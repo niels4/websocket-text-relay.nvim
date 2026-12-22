@@ -8,4 +8,5 @@ cd "$(dirname "$0")"
 mise trust --quiet
 mise install
 mise lock
+mise run deps
 echo "Done."

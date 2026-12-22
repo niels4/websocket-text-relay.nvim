@@ -1,3 +1,4 @@
+local wss = require('websocket-text-relay.websocket.server')
 local M = {}
 
 local last_enabled = 0
@@ -6,12 +7,14 @@ local enabled = false
 M.enable = function()
   enabled = true
   last_enabled = os.time()
-  vim.notify('WTR V2 Enabled')
+  vim.notify('WTR Enabled')
+  wss.start()
 end
 
 M.disable = function()
   enabled = false
-  vim.notify('WTR V2 disabled')
+  vim.notify('WTR disabled')
+  wss.stop()
 end
 
 M.toggle = function()

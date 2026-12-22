@@ -23,7 +23,11 @@ platforms.linux-x64 = { asset_pattern = "emmylua_ls-linux-x64.tar.gz" }
 VIMRUNTIME = { value = "{{ exec(command='nvim --clean --headless +\"lua io.stdout:write(vim.env.VIMRUNTIME)\" +qa') }}", tools = true }
 
 [tasks]
-fmt = "stylua lua plugin"
-"fmt:check" = "stylua --check lua plugin"
+deps = "nvim --clean -l tests/deps.lua"
+fmt = "stylua lua plugin tests"
+"fmt:check" = "stylua --check lua plugin tests"
 lint = "emmylua_check --warnings-as-errors ."
-check = ["mise run fmt:check", "mise run lint"]
+check = ["mise run fmt:check", "mise run lint", "mise run test"]
+test = { depends = ["deps"], run = "nvim --headless --noplugin -u tests/helpers/integration-scaffold.lua -l tests/test.lua" }
+"test:unit" = { depends = ["deps"], run = "nvim --headless --noplugin -u tests/helpers/integration-scaffold.lua -l tests/test.lua --unit" }
+"test:integration" = { depends = ["deps"], run = "nvim --headless --noplugin -u tests/helpers/integration-scaffold.lua -l tests/test.lua --integration" }

@@ -1,5 +1,5 @@
 local options = require('websocket-text-relay.options')
-local wtr = require('websocket-text-relay.wtr-client')
+local wtr = require('websocket-text-relay.wtr-commands')
 
 local M = {}
 

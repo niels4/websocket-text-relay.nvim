@@ -24,8 +24,12 @@ M.opts = {
   allowed_hosts = {},
 }
 
+---@type WtrOptions?
+M.user_opts = nil
+
 ---@param user_opts WtrOptions
 M.set_opts = function(user_opts)
+  M.user_opts = vim.deepcopy(user_opts)
   M.opts.cmd = user_opts.cmd or M.opts.cmd
   M.opts.updates_per_second = user_opts.updates_per_second or M.opts.updates_per_second
   M.opts.allow_network_access = user_opts.allow_network_access or M.opts.allow_network_access
