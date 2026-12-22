@@ -1,0 +1,250 @@
+local bit = require('bit')
+local MiniTest = require('mini.test')
+local ws_server = require('websocket-text-relay.websocket.ws-server')
+
+local eq = MiniTest.expect.equality
+local child = MiniTest.new_child_neovim()
+
+---@type integer
+local port = 0
+
+---Encode a masked client-to-server WebSocket frame (RFC 6455 requires clients to mask).
+---@param opcode integer
+---@param payload string
+---@return string
+local function encode_client_frame(opcode, payload)
+  local m1, m2, m3, m4 = 0x37, 0xfa, 0x21, 0x3d
+  local mask = { m1, m2, m3, m4 }
+  local len = #payload
+  local b1 = bit.bor(0x80, bit.band(opcode, 0x0f))
+
+  local header
+  if len < 126 then
+    header = string.char(b1, bit.bor(0x80, len), m1, m2, m3, m4)
+  elseif len < 65536 then
+    header = string.char(b1, bit.bor(0x80, 126), bit.band(bit.rshift(len, 8), 0xff), bit.band(len, 0xff), m1, m2, m3, m4)
+  else
+    header = string.char(
+      b1,
+      bit.bor(0x80, 127),
+      0,
+      0,
+      0,
+      0,
+      bit.band(bit.rshift(len, 24), 0xff),
+      bit.band(bit.rshift(len, 16), 0xff),
+      bit.band(bit.rshift(len, 8), 0xff),
+      bit.band(len, 0xff),
+      m1,
+      m2,
+      m3,
+      m4
+    )
+  end
+
+  ---@type string[]
+  local masked = {}
+  for i = 1, len do
+    local b = payload:byte(i) or 0
+    local m = mask[((i - 1) % 4) + 1] or 0
+    masked[i] = string.char(bit.bxor(b, m))
+  end
+
+  return header .. table.concat(masked)
+end
+
+---@class TestWsClient
+---@field send fun(opcode: integer, payload: string)
+---@field recv_frame fun(timeout_ms?: integer): WtrWsFrame?
+---@field wait_closed fun(timeout_ms?: integer): boolean
+---@field close fun()
+---@field handshake_response string
+
+---Connect a test WebSocket client to `127.0.0.1:<port>` and complete the RFC 6455 HTTP Upgrade.
+---@param pipelined_bytes? string Optional raw WebSocket frame bytes sent right after the HTTP upgrade headers.
+---@return TestWsClient
+local function connect_ws(pipelined_bytes)
+  local tcp = assert(vim.uv.new_tcp(), 'failed to create client tcp handle')
+  local raw_buf = ''
+  local upgraded = false
+  local closed = false
+  local handshake_response = ''
+
+  local req = table.concat({
+    'GET / HTTP/1.1',
+    'Host: 127.0.0.1:' .. tostring(port),
+    'Upgrade: websocket',
+    'Connection: Upgrade',
+    'Sec-WebSocket-Version: 13',
+    'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+    '',
+    '',
+  }, '\r\n') .. (pipelined_bytes or '')
+
+  tcp:connect('127.0.0.1', port, function(connect_err)
+    assert(not connect_err, 'failed to connect test ws client')
+    tcp:read_start(function(read_err, chunk)
+      if read_err or not chunk then
+        closed = true
+        if not tcp:is_closing() then
+          tcp:close()
+        end
+        return
+      end
+
+      raw_buf = raw_buf .. chunk
+      if not upgraded then
+        local head_end = raw_buf:find('\r\n\r\n', 1, true)
+        if head_end then
+          handshake_response = raw_buf:sub(1, head_end + 3)
+          raw_buf = raw_buf:sub(head_end + 4)
+          upgraded = true
+        end
+      end
+    end)
+    tcp:write(req)
+  end)
+
+  local ok = vim.wait(2000, function()
+    return upgraded or closed
+  end, 10)
+  assert(ok and upgraded, 'WebSocket upgrade did not complete')
+
+  return {
+    handshake_response = handshake_response,
+    send = function(opcode, payload)
+      tcp:write(encode_client_frame(opcode, payload))
+    end,
+    recv_frame = function(timeout_ms)
+      ---@type WtrWsFrame?
+      local decoded = nil
+      vim.wait(timeout_ms or 2000, function()
+        local frame, next_idx = ws_server.decode_frame(raw_buf)
+        if frame and next_idx then
+          raw_buf = raw_buf:sub(next_idx)
+          decoded = frame
+          return true
+        end
+        return closed
+      end, 10)
+      return decoded
+    end,
+    wait_closed = function(timeout_ms)
+      return vim.wait(timeout_ms or 2000, function()
+        return closed
+      end, 10)
+    end,
+    close = function()
+      closed = true
+      if not tcp:is_closing() then
+        tcp:read_stop()
+        tcp:close()
+      end
+    end,
+  }
+end
+
+local T = MiniTest.new_set({
+  hooks = {
+    pre_once = function()
+      child.restart({ '-u', 'tests/helpers/integration-scaffold.lua' })
+      child.lua([[require('websocket-text-relay').setup({ port = 0 })]])
+      child.cmd('WtrEnable')
+      local bound = child.lua_get([[require('websocket-text-relay.websocket.ws-server').get_port()]])
+      assert(type(bound) == 'number' and bound > 0, 'child ws-server failed to bind ephemeral port')
+      port = math.floor(bound)
+    end,
+    post_once = function()
+      child.cmd('WtrDisable')
+      child.stop()
+    end,
+  },
+})
+
+T['responds to WebSocket ping with matching pong payload'] = function()
+  local ws = connect_ws()
+  eq(vim.startswith(ws.handshake_response, 'HTTP/1.1 101 Switching Protocols\r\n'), true)
+  eq(ws.handshake_response:find('Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n', 1, true) ~= nil, true)
+
+  ws.send(0x9, 'ping-check')
+  local pong = ws.recv_frame()
+  ws.close()
+
+  eq(pong ~= nil, true)
+  ---@cast pong WtrWsFrame
+  eq(pong.fin, true)
+  eq(pong.opcode, 0xA)
+  eq(pong.masked, false)
+  eq(pong.payload, 'ping-check')
+end
+
+T['echoes small and extended-length binary frames'] = function()
+  local ws = connect_ws()
+
+  local small_payload = 'hello\0\1\2websocket'
+  ws.send(0x2, small_payload)
+  local echoed_small = ws.recv_frame()
+  eq(echoed_small ~= nil, true)
+  ---@cast echoed_small WtrWsFrame
+  eq(echoed_small.opcode, 0x2)
+  eq(echoed_small.masked, false)
+  eq(echoed_small.payload, small_payload)
+
+  local medium_payload = string.rep('binary-echo-chunk-', 32)
+  ws.send(0x2, medium_payload)
+  local echoed_medium = ws.recv_frame()
+  ws.close()
+
+  eq(echoed_medium ~= nil, true)
+  ---@cast echoed_medium WtrWsFrame
+  eq(echoed_medium.opcode, 0x2)
+  eq(echoed_medium.masked, false)
+  eq(echoed_medium.payload, medium_payload)
+end
+
+T['handles pipelined binary frame sent immediately after HTTP upgrade'] = function()
+  local ws = connect_ws(encode_client_frame(0x2, 'pipelined-echo'))
+  local echoed = ws.recv_frame()
+  ws.close()
+
+  eq(echoed ~= nil, true)
+  ---@cast echoed WtrWsFrame
+  eq(echoed.opcode, 0x2)
+  eq(echoed.payload, 'pipelined-echo')
+end
+
+T['rejects text frames with Close code 1003 and disconnects'] = function()
+  local ws = connect_ws()
+  ws.send(0x1, 'text frames are rejected')
+
+  local close_frame = ws.recv_frame()
+  local is_closed = ws.wait_closed()
+  ws.close()
+
+  eq(close_frame ~= nil, true)
+  ---@cast close_frame WtrWsFrame
+  eq(close_frame.opcode, 0x8)
+  local hi = close_frame.payload:byte(1) or 0
+  local lo = close_frame.payload:byte(2) or 0
+  eq(bit.bor(bit.lshift(hi, 8), lo), 1003)
+  eq(is_closed, true)
+end
+
+T['completes Close handshake and disconnects'] = function()
+  local ws = connect_ws()
+  ws.send(0x8, string.char(0x03, 0xe8)) -- 1000 Normal Closure
+
+  local close_frame = ws.recv_frame()
+  local is_closed = ws.wait_closed()
+  ws.close()
+
+  eq(close_frame ~= nil, true)
+  ---@cast close_frame WtrWsFrame
+  eq(close_frame.opcode, 0x8)
+  local hi = close_frame.payload:byte(1) or 0
+  local lo = close_frame.payload:byte(2) or 0
+  eq(bit.bor(bit.lshift(hi, 8), lo), 1000)
+  eq(is_closed, true)
+end
+
+return T

@@ -12,9 +12,11 @@ if [ "${1:-}" = "-i" ] || [ "${1:-}" = "--interactive" ]; then
   exec nvim --clean --cmd "set rtp^=$dir" "$@"
 fi
 
+# Without setup(): use ephemeral port 0 so smoke checks never collide with port 38379.
 nvim --clean --headless \
   --cmd "set rtp^=$dir" \
   -c "runtime plugin/websocket-text-relay.lua" \
+  -c "lua require('websocket-text-relay.options').opts.port = 0" \
   -c "WtrEnable" \
   -c "WtrToggle" \
   -c "WtrDisable" \
@@ -24,7 +26,7 @@ nvim --clean --headless \
 nvim --clean --headless \
   --cmd "set rtp^=$dir" \
   -c "runtime plugin/websocket-text-relay.lua" \
-  -c "lua require('websocket-text-relay').setup()" \
+  -c "lua require('websocket-text-relay').setup({ port = 0 })" \
   -c "WtrEnable" \
   -c "WtrToggle" \
   -c "WtrDisable" \

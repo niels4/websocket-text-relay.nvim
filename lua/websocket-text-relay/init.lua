@@ -3,7 +3,7 @@ local wtr = require('websocket-text-relay.wtr-commands')
 
 local M = {}
 
----@param user_opts? WtrOptions
+---@param user_opts? WtrUserOptions
 M.setup = function(user_opts)
   user_opts = user_opts or {}
   options.set_opts(user_opts)

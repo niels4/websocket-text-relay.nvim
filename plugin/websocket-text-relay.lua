@@ -6,7 +6,7 @@ vim.api.nvim_create_user_command('WtrToggle', wtr.toggle, { nargs = 0 })
 
 -- Development helper: reloads all plugin modules and commands in place with the previous setup options.
 local function reload()
-  ---@type WtrOptions?
+  ---@type WtrUserOptions?
   local prev_opts = nil
   local options_mod = package.loaded['websocket-text-relay.options']
   if type(options_mod) == 'table' then
