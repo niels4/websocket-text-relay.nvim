@@ -1,0 +1,41 @@
+{
+  "$schema": "https://raw.githubusercontent.com/EmmyLuaLs/emmylua-analyzer-rust/0.25.1/crates/emmylua_code_analysis/resources/schema.json",
+  "runtime": {
+    "version": "LuaJIT",
+    "requirePattern": [
+      "lua/?.lua",
+      "lua/?/init.lua"
+    ]
+  },
+  "workspace": {
+    "library": [
+      "$VIMRUNTIME"
+    ]
+  },
+  "format": {
+    "externalTool": {
+      "program": "stylua",
+      "args": ["-", "--stdin-filepath", "${file}"]
+    }
+  },
+  "diagnostics": {
+    "enables": [
+      "code-style-check",
+      "missing-global-doc",
+      "non-literal-expressions-in-assert",
+      "unknown-doc-tag"
+    ],
+    "severity": {
+      "deprecated": "warning",
+      "duplicate-require": "warning",
+      "preferred-local-alias": "warning",
+      "redefined-local": "warning",
+      "unreachable-code": "warning",
+      "unused": "warning"
+    }
+  },
+  "strict": {
+    "typeCall": true,
+    "arrayIndex": true
+  }
+}

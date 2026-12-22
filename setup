@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Trust mise.toml, install pinned tools (stylua, emmylua_check, emmylua_ls),
+# and update mise.lock. Run after a fresh clone or whenever mise.toml changes.
+
+cd "$(dirname "$0")"
+mise trust --quiet
+mise install
+mise lock
+echo "Done."

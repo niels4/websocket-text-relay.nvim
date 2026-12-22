@@ -1,0 +1,32 @@
+#!/usr/bin/env sh
+set -eu
+
+# Load this plugin into a clean Neovim instance.
+# Usage: ./run          (headless smoke run: commands without setup() and with setup())
+#        ./run -i       (interactive nvim with this plugin on runtimepath)
+
+dir="$(cd "$(dirname "$0")" && pwd)"
+
+if [ "${1:-}" = "-i" ] || [ "${1:-}" = "--interactive" ]; then
+  shift
+  exec nvim --clean --cmd "set rtp^=$dir" "$@"
+fi
+
+nvim --clean --headless \
+  --cmd "set rtp^=$dir" \
+  -c "runtime plugin/websocket-text-relay.lua" \
+  -c "WtrEnable" \
+  -c "WtrToggle" \
+  -c "WtrDisable" \
+  -c "if !empty(v:errmsg) | cquit 1 | endif" \
+  -c "qa!"
+
+nvim --clean --headless \
+  --cmd "set rtp^=$dir" \
+  -c "runtime plugin/websocket-text-relay.lua" \
+  -c "lua require('websocket-text-relay').setup()" \
+  -c "WtrEnable" \
+  -c "WtrToggle" \
+  -c "WtrDisable" \
+  -c "if !empty(v:errmsg) | cquit 1 | endif" \
+  -c "qa!"

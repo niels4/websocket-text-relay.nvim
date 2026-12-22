@@ -17,6 +17,7 @@ local M = {}
 
 ---@type WtrOptionsInternal
 M.opts = {
+  ---@type string|string[]
   cmd = 'websocket-text-relay',
   updates_per_second = DEFAULT_UPDATES_PER_SECOND,
   allow_network_access = false,

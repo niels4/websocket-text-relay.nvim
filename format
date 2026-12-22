@@ -1,4 +1,5 @@
 #!/usr/bin/env sh
 set -eu
 
-stylua lua
+cd "$(dirname "$0")"
+mise run fmt
