@@ -2,6 +2,7 @@ local M = {}
 
 ---@class FakeTimer
 ---@field active boolean
+---@field closed boolean
 ---@field due integer
 ---@field callback? fun()
 
@@ -23,6 +24,7 @@ function M.create_fake_clock()
     ---@type FakeTimer
     local state = {
       active = false,
+      closed = false,
       due = 0,
       callback = nil,
     }
@@ -47,7 +49,13 @@ function M.create_fake_clock()
 
     function timer.close()
       state.active = false
+      state.closed = true
       state.callback = nil
+    end
+
+    ---@return boolean
+    function timer.is_closing()
+      return state.closed
     end
 
     ---@cast timer uv.uv_timer_t

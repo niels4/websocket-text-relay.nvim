@@ -2,29 +2,51 @@ local options = require('websocket-text-relay.options')
 local wss = require('websocket-text-relay.websocket.ws-server')
 local M = {}
 
-local last_enabled = 0
+local TOGGLE_GUARD_MS = 1000
+
+---@type integer?
+local last_enabled_ms = nil
 local enabled = false
 
+---@return boolean
+M.is_enabled = function()
+  return enabled
+end
+
+---@return boolean, string?
 M.enable = function()
+  if enabled then
+    return true, nil
+  end
+
+  local port, err = wss.start(options.opts)
+  if not port then
+    return false, err
+  end
+
   enabled = true
-  last_enabled = os.time()
+  last_enabled_ms = vim.uv.now()
   vim.notify('WTR Enabled')
-  wss.start(options.opts)
+  return true, nil
 end
 
 M.disable = function()
-  enabled = false
-  vim.notify('WTR disabled')
-  wss.stop()
-end
-
-M.toggle = function()
-  -- prevent toggle from disabling the server immediately after starting up
-  if os.time() - last_enabled <= 1 then
+  if not enabled and not wss.is_running() then
     return
   end
 
+  enabled = false
+  last_enabled_ms = nil
+  wss.stop()
+  vim.notify('WTR disabled')
+end
+
+M.toggle = function()
   if enabled then
+    -- Prevent toggle from disabling the server immediately after starting up.
+    if last_enabled_ms ~= nil and (vim.uv.now() - last_enabled_ms) <= TOGGLE_GUARD_MS then
+      return
+    end
     M.disable()
   else
     M.enable()

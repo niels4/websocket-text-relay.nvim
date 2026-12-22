@@ -5,6 +5,12 @@ local http_server = require('websocket-text-relay.websocket.http-server')
 
 local INITIAL_RX_BUF_BYTES = 65536
 local MAX_FRAME_BYTES = 16 * 1024 * 1024
+local MAX_WRITE_QUEUE_BYTES = 8 * 1024 * 1024
+
+local IS_LE = ffi.abi('le')
+local UINTPTR_T = ffi.typeof('uintptr_t')
+local U32_T = ffi.typeof('uint32_t')
+local U32_PTR_T = ffi.typeof('uint32_t*')
 
 local OPCODE_CONTINUATION = 0x0
 local OPCODE_TEXT = 0x1
@@ -16,6 +22,9 @@ local OPCODE_PONG = 0xA
 ---@class WtrBytePtr: ffi.cdata*
 ---@field [integer] integer
 ---@operator add(integer): WtrBytePtr
+
+---@class WtrU32Ptr: ffi.cdata*
+---@field [integer] integer
 
 ---@class WtrWsFrame
 ---@field fin boolean
@@ -44,38 +53,108 @@ local running = false
 ---@param m3 integer
 ---@param m4 integer
 local function unmask_inplace(ptr, len, m1, m2, m3, m4)
-  local i = 0
-  local n4 = len - 3
-  while i < n4 do
-    ptr[i] = bit.bxor(ptr[i], m1)
-    ptr[i + 1] = bit.bxor(ptr[i + 1], m2)
-    ptr[i + 2] = bit.bxor(ptr[i + 2], m3)
-    ptr[i + 3] = bit.bxor(ptr[i + 3], m4)
-    i = i + 4
+  if len <= 0 or (m1 == 0 and m2 == 0 and m3 == 0 and m4 == 0) then
+    return
   end
-  if i < len then
-    ptr[i] = bit.bxor(ptr[i], m1)
-    if i + 1 < len then
+
+  if len < 8 then
+    local i = 0
+    local n4 = len - 3
+    while i < n4 do
+      ptr[i] = bit.bxor(ptr[i], m1)
       ptr[i + 1] = bit.bxor(ptr[i + 1], m2)
-      if i + 2 < len then
-        ptr[i + 2] = bit.bxor(ptr[i + 2], m3)
+      ptr[i + 2] = bit.bxor(ptr[i + 2], m3)
+      ptr[i + 3] = bit.bxor(ptr[i + 3], m4)
+      i = i + 4
+    end
+    if i < len then
+      ptr[i] = bit.bxor(ptr[i], m1)
+      if i + 1 < len then
+        ptr[i + 1] = bit.bxor(ptr[i + 1], m2)
+        if i + 2 < len then
+          ptr[i + 2] = bit.bxor(ptr[i + 2], m3)
+        end
+      end
+    end
+    return
+  end
+
+  local low32 = tonumber(ffi.cast(U32_T, ffi.cast(UINTPTR_T, ptr)))
+  ---@cast low32 integer
+  local mis = bit.band(low32, 3)
+  local off = 0
+  if mis ~= 0 then
+    local peel = 4 - mis
+    if peel == 1 then
+      ptr[0] = bit.bxor(ptr[0], m1)
+      m1, m2, m3, m4 = m2, m3, m4, m1
+    elseif peel == 2 then
+      ptr[0] = bit.bxor(ptr[0], m1)
+      ptr[1] = bit.bxor(ptr[1], m2)
+      m1, m2, m3, m4 = m3, m4, m1, m2
+    else
+      ptr[0] = bit.bxor(ptr[0], m1)
+      ptr[1] = bit.bxor(ptr[1], m2)
+      ptr[2] = bit.bxor(ptr[2], m3)
+      m1, m2, m3, m4 = m4, m1, m2, m3
+    end
+    off = peel
+  end
+
+  local mask32
+  if IS_LE then
+    mask32 = bit.bor(m1, bit.lshift(m2, 8), bit.lshift(m3, 16), bit.lshift(m4, 24))
+  else
+    mask32 = bit.bor(bit.lshift(m1, 24), bit.lshift(m2, 16), bit.lshift(m3, 8), m4)
+  end
+
+  local p32 = ffi.cast(U32_PTR_T, ptr + off)
+  ---@cast p32 WtrU32Ptr
+  local words = bit.rshift(len - off, 2)
+  local w = 0
+  local w4 = words - 3
+  while w < w4 do
+    p32[w] = bit.bxor(p32[w], mask32)
+    p32[w + 1] = bit.bxor(p32[w + 1], mask32)
+    p32[w + 2] = bit.bxor(p32[w + 2], mask32)
+    p32[w + 3] = bit.bxor(p32[w + 3], mask32)
+    w = w + 4
+  end
+  while w < words do
+    p32[w] = bit.bxor(p32[w], mask32)
+    w = w + 1
+  end
+
+  local tail = off + bit.lshift(words, 2)
+  if tail < len then
+    ptr[tail] = bit.bxor(ptr[tail], m1)
+    if tail + 1 < len then
+      ptr[tail + 1] = bit.bxor(ptr[tail + 1], m2)
+      if tail + 2 < len then
+        ptr[tail + 2] = bit.bxor(ptr[tail + 2], m3)
       end
     end
   end
 end
 
----Encode an unmasked server-to-client WebSocket frame (FIN=1).
+---Encode a FIN=1 unmasked server-to-client WebSocket frame header (2, 4, or 10 bytes).
 ---@param opcode integer
----@param payload string
+---@param len integer
 ---@return string
-M.encode_frame = function(opcode, payload)
-  local len = #payload
-  local b1 = bit.bor(0x80, bit.band(opcode, 0x0f))
+M.encode_frame_header = function(opcode, len)
+  if len < 0 then
+    error(('frame payload length must be non-negative, got %d'):format(len), 2)
+  end
+  local op = bit.band(opcode, 0x0f)
+  if op >= 0x8 and len > 125 then
+    error(('control frame payload exceeds 125 bytes: %d'):format(len), 2)
+  end
 
+  local b1 = bit.bor(0x80, op)
   if len < 126 then
-    return string.char(b1, len) .. payload
+    return string.char(b1, len)
   elseif len < 65536 then
-    return string.char(b1, 126, bit.band(bit.rshift(len, 8), 0xff), bit.band(len, 0xff)) .. payload
+    return string.char(b1, 126, bit.band(bit.rshift(len, 8), 0xff), bit.band(len, 0xff))
   end
 
   return string.char(
@@ -89,7 +168,15 @@ M.encode_frame = function(opcode, payload)
     bit.band(bit.rshift(len, 16), 0xff),
     bit.band(bit.rshift(len, 8), 0xff),
     bit.band(len, 0xff)
-  ) .. payload
+  )
+end
+
+---Encode an unmasked server-to-client WebSocket frame (FIN=1).
+---@param opcode integer
+---@param payload string
+---@return string
+M.encode_frame = function(opcode, payload)
+  return M.encode_frame_header(opcode, #payload) .. payload
 end
 
 ---Encode a WebSocket Close frame with a 2-byte big-endian status code and optional reason.
@@ -167,6 +254,12 @@ M.decode_frame_buffer = function(rx_buf, require_masked)
   end
 
   local payload_len = bit.band(b2, 0x7f)
+
+  -- Control frames (opcode >= 0x8) must not be fragmented and must have payload <= 125 bytes.
+  if opcode >= 0x8 and (not fin or payload_len > 125) then
+    return nil, 1002
+  end
+
   local pos = 2
 
   if payload_len == 126 then
@@ -197,11 +290,6 @@ M.decode_frame_buffer = function(rx_buf, require_masked)
 
   if payload_len > MAX_FRAME_BYTES then
     return nil, 1009
-  end
-
-  -- Control frames (opcode >= 0x8) must not be fragmented and must have payload <= 125 bytes.
-  if opcode >= 0x8 and (not fin or payload_len > 125) then
-    return nil, 1002
   end
 
   local m1, m2, m3, m4 = 0, 0, 0, 0
@@ -333,10 +421,20 @@ local function send_close_and_disconnect(client, code, reason)
     http_server.close_client(client)
     return
   end
-  client:read_stop()
-  client:write(M.encode_close_frame(code, reason), function()
-    http_server.close_client(client)
-  end)
+  local clamped_reason = reason and reason:sub(1, 123) or nil
+  http_server.write_and_close(client, M.encode_close_frame(code, clamped_reason))
+end
+
+---@param client uv.uv_tcp_t
+---@param opcode integer
+---@param payload string
+---@return boolean ok
+local function write_frame(client, opcode, payload)
+  if client:is_closing() or client:get_write_queue_size() > MAX_WRITE_QUEUE_BYTES then
+    return false
+  end
+  local req = client:write({ M.encode_frame_header(opcode, #payload), payload })
+  return req ~= nil
 end
 
 ---@param client uv.uv_tcp_t
@@ -380,11 +478,23 @@ local function handle_upgrade(client, _req, leftover)
 
       if msg then
         if msg.opcode == OPCODE_PING then
-          client:write(M.encode_frame(OPCODE_PONG, msg.payload))
+          if not write_frame(client, OPCODE_PONG, msg.payload) then
+            closing = true
+            assembler.reset()
+            rx_buf:free()
+            http_server.close_client(client)
+            return
+          end
         elseif msg.opcode == OPCODE_PONG then
           -- No-op on unsolicited pong.
         elseif msg.opcode == OPCODE_BINARY then
-          client:write(M.encode_frame(OPCODE_BINARY, msg.payload))
+          if not write_frame(client, OPCODE_BINARY, msg.payload) then
+            closing = true
+            assembler.reset()
+            rx_buf:free()
+            http_server.close_client(client)
+            return
+          end
         elseif msg.opcode == OPCODE_TEXT then
           closing = true
           assembler.reset()
@@ -413,7 +523,7 @@ local function handle_upgrade(client, _req, leftover)
     end
   end
 
-  client:read_start(function(read_err, chunk)
+  local read_ok = client:read_start(function(read_err, chunk)
     if closing then
       return
     end
@@ -427,6 +537,13 @@ local function handle_upgrade(client, _req, leftover)
     rx_buf:put(chunk)
     drain_frames()
   end)
+  if not read_ok then
+    closing = true
+    assembler.reset()
+    rx_buf:free()
+    http_server.close_client(client)
+    return
+  end
 
   if #leftover > 0 then
     rx_buf:put(leftover)
@@ -439,13 +556,24 @@ M.get_port = function()
   return http_server.get_port()
 end
 
+---@return boolean
+M.is_running = function()
+  return running
+end
+
 ---@param opts WtrOptions
 ---@return integer? port
 ---@return string? err
 M.start = function(opts)
+  if running then
+    return http_server.get_port(), nil
+  end
+
   local port, err = http_server.start({
     host = opts.host,
     port = opts.port,
+    allow_network_access = opts.allow_network_access,
+    allowed_hosts = opts.allowed_hosts,
     on_upgrade = handle_upgrade,
   })
   if not port then

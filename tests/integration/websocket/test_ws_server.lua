@@ -78,6 +78,7 @@ end
 ---@class TestWsClient
 ---@field send fun(opcode: integer, payload: string, fin?: boolean)
 ---@field send_raw fun(bytes: string)
+---@field stop_reading fun()
 ---@field recv_frame fun(timeout_ms?: integer): WtrWsFrame?
 ---@field wait_closed fun(timeout_ms?: integer): boolean
 ---@field close fun()
@@ -140,6 +141,11 @@ local function connect_ws(pipelined_bytes)
     end,
     send_raw = function(bytes)
       tcp:write(bytes)
+    end,
+    stop_reading = function()
+      if not tcp:is_closing() then
+        tcp:read_stop()
+      end
     end,
     recv_frame = function(timeout_ms)
       ---@type WtrWsFrame?
@@ -399,6 +405,114 @@ T['rejects forbidden Close status code 1005 with Close code 1002 and disconnects
   local lo = close_frame.payload:byte(2) or 0
   eq(bit.bor(bit.lshift(hi, 8), lo), 1002)
   eq(is_closed, true)
+end
+
+T['handles 12 KiB pipelined binary frame sent immediately after HTTP upgrade'] = function()
+  local size = 12 * 1024
+  local payload = string.rep('0123456789abcdef', size / 16)
+  local ws = connect_ws(encode_client_frame(0x2, payload))
+  eq(vim.startswith(ws.handshake_response, 'HTTP/1.1 101 Switching Protocols\r\n'), true)
+
+  local echoed = ws.recv_frame(3000)
+  ws.close()
+
+  eq(echoed ~= nil, true)
+  ---@cast echoed WtrWsFrame
+  eq(echoed.opcode, 0x2)
+  eq(echoed.masked, false)
+  eq(#echoed.payload, size)
+  eq(echoed.payload, payload)
+end
+
+T['rejects 2-byte extended-length control frame immediately with Close code 1002'] = function()
+  local ws = connect_ws()
+  -- Ping (0x89) with masked=1 and 16-bit extended length marker (126 = 0x7e -> 0xfe), no further bytes.
+  ws.send_raw('\x89\xfe')
+
+  local close_frame = ws.recv_frame(2000)
+  local is_closed = ws.wait_closed(2000)
+  ws.close()
+
+  eq(close_frame ~= nil, true)
+  ---@cast close_frame WtrWsFrame
+  eq(close_frame.opcode, 0x8)
+  local hi = close_frame.payload:byte(1) or 0
+  local lo = close_frame.payload:byte(2) or 0
+  eq(bit.bor(bit.lshift(hi, 8), lo), 1002)
+  eq(is_closed, true)
+end
+
+T['echoes >64 KiB non-multiple-of-4 masked binary frame byte-for-byte'] = function()
+  local ws = connect_ws()
+  local size = 65539
+  local chunks = {}
+  local chunk_unit = string.rep('\x00\x01\x02\x7f\x80\xfe\xffA', 128)
+  local remaining = size
+  while remaining > 0 do
+    if remaining >= #chunk_unit then
+      chunks[#chunks + 1] = chunk_unit
+      remaining = remaining - #chunk_unit
+    else
+      chunks[#chunks + 1] = chunk_unit:sub(1, remaining)
+      remaining = 0
+    end
+  end
+  local payload = table.concat(chunks)
+  eq(#payload, size)
+
+  ws.send(0x2, payload)
+  local echoed = ws.recv_frame(4000)
+  ws.close()
+
+  eq(echoed ~= nil, true)
+  ---@cast echoed WtrWsFrame
+  eq(echoed.fin, true)
+  eq(echoed.opcode, 0x2)
+  eq(echoed.masked, false)
+  eq(#echoed.payload, size)
+  eq(echoed.payload, payload)
+end
+
+T['drops slow client when outbound write queue exceeds 8 MiB'] = function()
+  local ws = connect_ws()
+  local connected = vim.wait(2000, function()
+    return child.lua_get([[require('websocket-text-relay.websocket.http-server').get_client_count()]]) == 1
+  end, 10)
+  eq(connected, true)
+
+  ws.stop_reading()
+
+  local one_mib = 1024 * 1024
+  local m1, m2, m3, m4 = 0x37, 0xfa, 0x21, 0x3d
+  local header = string.char(
+    0x82,
+    bit.bor(0x80, 127),
+    0,
+    0,
+    0,
+    0,
+    bit.band(bit.rshift(one_mib, 24), 0xff),
+    bit.band(bit.rshift(one_mib, 16), 0xff),
+    bit.band(bit.rshift(one_mib, 8), 0xff),
+    bit.band(one_mib, 0xff),
+    m1,
+    m2,
+    m3,
+    m4
+  )
+  local masked_unit = string.char(bit.bxor(0x41, m1), bit.bxor(0x42, m2), bit.bxor(0x43, m3), bit.bxor(0x44, m4))
+  local frame_1mib = header .. string.rep(masked_unit, one_mib / 4)
+
+  for _ = 1, 16 do
+    ws.send_raw(frame_1mib)
+  end
+
+  local dropped = vim.wait(3000, function()
+    return child.lua_get([[require('websocket-text-relay.websocket.http-server').get_client_count()]]) == 0
+  end, 20)
+  ws.close()
+
+  eq(dropped, true)
 end
 
 return T

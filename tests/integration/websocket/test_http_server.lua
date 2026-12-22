@@ -208,13 +208,14 @@ end
 
 ---Send a raw HTTP request over TCP and return the response head.
 ---@param raw_req string
+---@param target_port? integer
 ---@return string
-local function send_raw_http(raw_req)
+local function send_raw_http(raw_req, target_port)
   local client = assert(vim.uv.new_tcp(), 'failed to create tcp handle')
   local received = ''
   local done = false
 
-  client:connect('127.0.0.1', port, function(connect_err)
+  client:connect('127.0.0.1', target_port or port, function(connect_err)
     assert(not connect_err, 'failed to connect to server')
     client:read_start(function(read_err, chunk)
       if read_err or not chunk then
@@ -241,6 +242,86 @@ local function send_raw_http(raw_req)
   end, 10)
 
   return received
+end
+
+---@param target_port integer
+---@param host_header? string
+---@param extra_headers? string[]
+---@return string
+local function make_upgrade_req(target_port, host_header, extra_headers)
+  local lines = {
+    'GET / HTTP/1.1',
+    'Host: ' .. (host_header or ('127.0.0.1:' .. tostring(target_port))),
+    'Connection: Upgrade',
+    'Upgrade: websocket',
+    'Sec-WebSocket-Version: 13',
+    'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+  }
+  if extra_headers then
+    for _, h in ipairs(extra_headers) do
+      table.insert(lines, h)
+    end
+  end
+  table.insert(lines, '')
+  table.insert(lines, '')
+  return table.concat(lines, '\r\n')
+end
+
+---@param target_port integer
+---@return uv.uv_tcp_t client
+---@return { eof: boolean, data: string } state
+local function open_idle_tcp(target_port)
+  local client = assert(vim.uv.new_tcp(), 'failed to create tcp handle')
+  local state = { eof = false, data = '' }
+  local connected = false
+
+  client:connect('127.0.0.1', target_port, function(connect_err)
+    assert(not connect_err, 'failed to connect to server')
+    connected = true
+    client:read_start(function(read_err, chunk)
+      if read_err or not chunk then
+        state.eof = true
+        if not client:is_closing() then
+          client:read_stop()
+          client:close()
+        end
+        return
+      end
+      state.data = state.data .. chunk
+    end)
+  end)
+
+  vim.wait(2000, function()
+    return connected
+  end, 10)
+  eq(connected, true)
+
+  return client, state
+end
+
+---@param handle uv.uv_tcp_t
+local function close_tcp_safe(handle)
+  if not handle:is_closing() then
+    handle:read_stop()
+    handle:close()
+  end
+end
+
+---@param fn fun(aux: any)
+local function with_aux_child(fn)
+  local aux = MiniTest.new_child_neovim()
+  aux.restart({ '-u', 'tests/helpers/integration-scaffold.lua' })
+  local ok, err = pcall(fn, aux)
+  pcall(function()
+    aux.cmd('WtrDisable')
+  end)
+  pcall(function()
+    aux.lua([[require('websocket-text-relay.websocket.http-server').stop()]])
+  end)
+  pcall(aux.stop)
+  if not ok then
+    error(err, 0)
+  end
 end
 
 T['rejects upgrade request missing Host header with 400'] = function()
@@ -274,6 +355,215 @@ T['upgrades request with multi-token Upgrade header and duplicate Connection lin
   local resp = send_raw_http(req)
   eq(vim.startswith(resp, 'HTTP/1.1 101 Switching Protocols\r\n'), true)
   eq(resp:find('Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n', 1, true) ~= nil, true)
+end
+
+T['S-01 Host validation rejects wrong hostname and wrong port, accepts loopback aliases'] = function()
+  local wrong_host = send_raw_http(make_upgrade_req(port, 'evil.com:' .. tostring(port)))
+  eq(vim.startswith(wrong_host, 'HTTP/1.1 403 Forbidden\r\n'), true)
+
+  local wrong_port = send_raw_http(make_upgrade_req(port, '127.0.0.1:9999'))
+  eq(vim.startswith(wrong_port, 'HTTP/1.1 403 Forbidden\r\n'), true)
+
+  local localhost_ok = send_raw_http(make_upgrade_req(port, 'localhost:' .. tostring(port)))
+  eq(vim.startswith(localhost_ok, 'HTTP/1.1 101 Switching Protocols\r\n'), true)
+
+  local ipv4_ok = send_raw_http(make_upgrade_req(port, '127.0.0.1:' .. tostring(port)))
+  eq(vim.startswith(ipv4_ok, 'HTTP/1.1 101 Switching Protocols\r\n'), true)
+end
+
+T['S-01 Origin validation with default empty allowed_hosts allows loopback and rejects external or null'] = function()
+  local ok_resp = send_raw_http(make_upgrade_req(port, nil, { 'Origin: http://localhost:3000' }))
+  eq(vim.startswith(ok_resp, 'HTTP/1.1 101 Switching Protocols\r\n'), true)
+
+  local evil_resp = send_raw_http(make_upgrade_req(port, nil, { 'Origin: https://evil.com' }))
+  eq(vim.startswith(evil_resp, 'HTTP/1.1 403 Forbidden\r\n'), true)
+
+  local null_resp = send_raw_http(make_upgrade_req(port, nil, { 'Origin: null' }))
+  eq(vim.startswith(null_resp, 'HTTP/1.1 403 Forbidden\r\n'), true)
+end
+
+T['S-01 exact Origin allowlist is decoupled from Host header'] = function()
+  with_aux_child(function(aux)
+    aux.lua([[require('websocket-text-relay').setup({ port = 0, allowed_hosts = { 'http://localhost:5173' } })]])
+    aux.cmd('WtrEnable')
+    local bound = aux.lua_get([[require('websocket-text-relay.websocket.ws-server').get_port()]])
+    assert(type(bound) == 'number' and bound > 0, 'aux server failed to bind')
+    local aux_port = math.floor(bound)
+
+    local ok_resp = send_raw_http(make_upgrade_req(aux_port, '127.0.0.1:' .. tostring(aux_port), { 'Origin: http://localhost:5173' }), aux_port)
+    eq(vim.startswith(ok_resp, 'HTTP/1.1 101 Switching Protocols\r\n'), true)
+
+    local wrong_origin_port = send_raw_http(make_upgrade_req(aux_port, '127.0.0.1:' .. tostring(aux_port), { 'Origin: http://localhost:9999' }), aux_port)
+    eq(vim.startswith(wrong_origin_port, 'HTTP/1.1 403 Forbidden\r\n'), true)
+  end)
+end
+
+T['S-01 bare host allowlist matches host and rejects suffix spoof'] = function()
+  with_aux_child(function(aux)
+    aux.lua([[require('websocket-text-relay').setup({ port = 0, allowed_hosts = { 'niels4.github.io' } })]])
+    aux.cmd('WtrEnable')
+    local bound = aux.lua_get([[require('websocket-text-relay.websocket.ws-server').get_port()]])
+    assert(type(bound) == 'number' and bound > 0, 'aux server failed to bind')
+    local aux_port = math.floor(bound)
+
+    local ok_resp = send_raw_http(make_upgrade_req(aux_port, nil, { 'Origin: https://niels4.github.io' }), aux_port)
+    eq(vim.startswith(ok_resp, 'HTTP/1.1 101 Switching Protocols\r\n'), true)
+
+    local spoof_resp = send_raw_http(make_upgrade_req(aux_port, nil, { 'Origin: https://niels4.github.io.evil.com' }), aux_port)
+    eq(vim.startswith(spoof_resp, 'HTTP/1.1 403 Forbidden\r\n'), true)
+  end)
+end
+
+T['S-01 allow_network_access permits non-loopback Host with matching port while still checking port and Origin'] = function()
+  with_aux_child(function(aux)
+    aux.lua([[require('websocket-text-relay').setup({ host = '127.0.0.1', port = 0, allow_network_access = true })]])
+    aux.cmd('WtrEnable')
+    local bound = aux.lua_get([[require('websocket-text-relay.websocket.ws-server').get_port()]])
+    assert(type(bound) == 'number' and bound > 0, 'aux server failed to bind')
+    local aux_port = math.floor(bound)
+
+    local lan_ok = send_raw_http(make_upgrade_req(aux_port, 'my-lan-box.local:' .. tostring(aux_port)), aux_port)
+    eq(vim.startswith(lan_ok, 'HTTP/1.1 101 Switching Protocols\r\n'), true)
+
+    local wrong_port = send_raw_http(make_upgrade_req(aux_port, 'my-lan-box.local:9999'), aux_port)
+    eq(vim.startswith(wrong_port, 'HTTP/1.1 403 Forbidden\r\n'), true)
+
+    local bad_origin = send_raw_http(make_upgrade_req(aux_port, 'my-lan-box.local:' .. tostring(aux_port), { 'Origin: https://evil.com' }), aux_port)
+    eq(vim.startswith(bad_origin, 'HTTP/1.1 403 Forbidden\r\n'), true)
+  end)
+end
+
+T['S-03 valid Upgrade with 12 KiB pipelined binary payload succeeds and preserves full leftover'] = function()
+  with_aux_child(function(aux)
+    aux.lua([[
+      _G._wtr_expected_leftover = string.rep('\0ABC\255123', 1536)
+      _G._wtr_leftover_len = nil
+      _G._wtr_leftover_match = nil
+      local http_server = require('websocket-text-relay.websocket.http-server')
+      _G._wtr_aux_port = http_server.start({
+        host = '127.0.0.1',
+        port = 0,
+        on_upgrade = function(c, _req, leftover)
+          _G._wtr_leftover_len = #leftover
+          _G._wtr_leftover_match = (leftover == _G._wtr_expected_leftover)
+          http_server.close_client(c)
+        end,
+      })
+    ]])
+    local bound = aux.lua_get([[_G._wtr_aux_port]])
+    assert(type(bound) == 'number' and bound > 0, 'aux server failed to bind')
+    local aux_port = math.floor(bound)
+
+    local payload = string.rep('\0ABC\255123', 1536)
+    eq(#payload, 12288)
+    local resp = send_raw_http(make_upgrade_req(aux_port) .. payload, aux_port)
+    eq(vim.startswith(resp, 'HTTP/1.1 101 Switching Protocols\r\n'), true)
+
+    local done = vim.wait(2000, function()
+      return aux.lua_get([[_G._wtr_leftover_len ~= nil]])
+    end, 10)
+    eq(done, true)
+    eq(aux.lua_get([[_G._wtr_leftover_len]]), 12288)
+    eq(aux.lua_get([[_G._wtr_leftover_match]]), true)
+  end)
+end
+
+T['S-05 rejects malformed HTTP request lines and headers with 400'] = function()
+  local cases = {
+    'GET  / HTTP/1.1\r\nHost: 127.0.0.1:' .. tostring(port) .. '\r\n\r\n',
+    'GET / HTTP/1\r\nHost: 127.0.0.1:' .. tostring(port) .. '\r\n\r\n',
+    'GET / HTTP/1.1\r\nHost: 127.0.0.1:' .. tostring(port) .. '\0\r\n\r\n',
+    'GET / HTTP/1.1\r\nMalformedHeader\r\nHost: 127.0.0.1:' .. tostring(port) .. '\r\n\r\n',
+    'GET / HTTP/1.1\r\nHost : 127.0.0.1:' .. tostring(port) .. '\r\n\r\n',
+    'GET / HTTP/1.1\r\nHost: 127.0.0.1:' .. tostring(port) .. '\r\nX-Ctrl: bad\x07val\r\n\r\n',
+  }
+  for _, raw_req in ipairs(cases) do
+    local resp = send_raw_http(raw_req)
+    eq(vim.startswith(resp, 'HTTP/1.1 400 Bad Request\r\n'), true)
+  end
+end
+
+T['S-02 handshake_timeout_ms closes idle non-upgraded client and resets client count'] = function()
+  with_aux_child(function(aux)
+    aux.lua([[
+      local http_server = require('websocket-text-relay.websocket.http-server')
+      _G._wtr_aux_port = http_server.start({
+        host = '127.0.0.1',
+        port = 0,
+        handshake_timeout_ms = 100,
+        on_upgrade = function(c)
+          http_server.close_client(c)
+        end,
+      })
+    ]])
+    local bound = aux.lua_get([[_G._wtr_aux_port]])
+    assert(type(bound) == 'number' and bound > 0, 'aux server failed to bind')
+    local aux_port = math.floor(bound)
+
+    local c1, s1 = open_idle_tcp(aux_port)
+    local seen = vim.wait(1000, function()
+      return aux.lua_get([[require('websocket-text-relay.websocket.http-server').get_client_count()]]) == 1
+    end, 10)
+    eq(seen, true)
+
+    local closed = vim.wait(2000, function()
+      return s1.eof and aux.lua_get([[require('websocket-text-relay.websocket.http-server').get_client_count()]]) == 0
+    end, 20)
+    close_tcp_safe(c1)
+    eq(closed, true)
+    eq(s1.eof, true)
+    eq(aux.lua_get([[require('websocket-text-relay.websocket.http-server').get_client_count()]]), 0)
+  end)
+end
+
+T['S-02 max_connections drops excess connection immediately and recovers when slot frees'] = function()
+  with_aux_child(function(aux)
+    aux.lua([[
+      local http_server = require('websocket-text-relay.websocket.http-server')
+      _G._wtr_aux_port = http_server.start({
+        host = '127.0.0.1',
+        port = 0,
+        max_connections = 2,
+        handshake_timeout_ms = 5000,
+        on_upgrade = function(c)
+          http_server.close_client(c)
+        end,
+      })
+    ]])
+    local bound = aux.lua_get([[_G._wtr_aux_port]])
+    assert(type(bound) == 'number' and bound > 0, 'aux server failed to bind')
+    local aux_port = math.floor(bound)
+
+    local c1 = open_idle_tcp(aux_port)
+    local c2 = open_idle_tcp(aux_port)
+    local at_cap = vim.wait(1000, function()
+      return aux.lua_get([[require('websocket-text-relay.websocket.http-server').get_client_count()]]) == 2
+    end, 10)
+    if not at_cap then
+      close_tcp_safe(c1)
+      close_tcp_safe(c2)
+    end
+    eq(at_cap, true)
+
+    local c3, s3 = open_idle_tcp(aux_port)
+    local rejected = vim.wait(1000, function()
+      return s3.eof
+    end, 10)
+    close_tcp_safe(c3)
+    eq(rejected, true)
+    eq(s3.data, '')
+    eq(aux.lua_get([[require('websocket-text-relay.websocket.http-server').get_client_count()]]), 2)
+
+    close_tcp_safe(c1)
+    local freed = vim.wait(1000, function()
+      return aux.lua_get([[require('websocket-text-relay.websocket.http-server').get_client_count()]]) == 1
+    end, 10)
+    eq(freed, true)
+
+    local ok_resp = send_raw_http(make_upgrade_req(aux_port), aux_port)
+    close_tcp_safe(c2)
+    eq(vim.startswith(ok_resp, 'HTTP/1.1 101 Switching Protocols\r\n'), true)
+  end)
 end
 
 return T
