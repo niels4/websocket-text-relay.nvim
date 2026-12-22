@@ -1,4 +1,5 @@
 local bit = require('bit')
+local buffer = require('string.buffer')
 local MiniTest = require('mini.test')
 local ws_server = require('websocket-text-relay.websocket.ws-server')
 
@@ -11,12 +12,14 @@ local port = 0
 ---Encode a masked client-to-server WebSocket frame (RFC 6455 requires clients to mask).
 ---@param opcode integer
 ---@param payload string
+---@param fin? boolean Defaults to `true`.
 ---@return string
-local function encode_client_frame(opcode, payload)
+local function encode_client_frame(opcode, payload, fin)
   local m1, m2, m3, m4 = 0x37, 0xfa, 0x21, 0x3d
   local mask = { m1, m2, m3, m4 }
   local len = #payload
-  local b1 = bit.bor(0x80, bit.band(opcode, 0x0f))
+  local fin_bit = fin == false and 0x00 or 0x80
+  local b1 = bit.bor(fin_bit, bit.band(opcode, 0x0f))
 
   local header
   if len < 126 then
@@ -53,8 +56,28 @@ local function encode_client_frame(opcode, payload)
   return header .. table.concat(masked)
 end
 
+---Decode a single WebSocket frame from the start of a Lua string.
+---Returns `(frame, next_index, nil)` on success, `(nil, nil, nil)` when more bytes are needed,
+---or `(nil, nil, close_code)` on protocol error.
+---@param buf string
+---@return WtrWsFrame? frame
+---@return integer? next_index
+---@return integer? err_code
+local function decode_frame(buf)
+  local tmp = buffer.new(#buf)
+  tmp:put(buf)
+  local start_len = #tmp
+  local frame, err_code = ws_server.decode_frame_buffer(tmp)
+  if not frame then
+    return nil, nil, err_code
+  end
+  local consumed = start_len - #tmp
+  return frame, consumed + 1, nil
+end
+
 ---@class TestWsClient
----@field send fun(opcode: integer, payload: string)
+---@field send fun(opcode: integer, payload: string, fin?: boolean)
+---@field send_raw fun(bytes: string)
 ---@field recv_frame fun(timeout_ms?: integer): WtrWsFrame?
 ---@field wait_closed fun(timeout_ms?: integer): boolean
 ---@field close fun()
@@ -112,14 +135,17 @@ local function connect_ws(pipelined_bytes)
 
   return {
     handshake_response = handshake_response,
-    send = function(opcode, payload)
-      tcp:write(encode_client_frame(opcode, payload))
+    send = function(opcode, payload, fin)
+      tcp:write(encode_client_frame(opcode, payload, fin))
+    end,
+    send_raw = function(bytes)
+      tcp:write(bytes)
     end,
     recv_frame = function(timeout_ms)
       ---@type WtrWsFrame?
       local decoded = nil
       vim.wait(timeout_ms or 2000, function()
-        local frame, next_idx = ws_server.decode_frame(raw_buf)
+        local frame, next_idx = decode_frame(raw_buf)
         if frame and next_idx then
           raw_buf = raw_buf:sub(next_idx)
           decoded = frame
@@ -244,6 +270,151 @@ T['completes Close handshake and disconnects'] = function()
   local hi = close_frame.payload:byte(1) or 0
   local lo = close_frame.payload:byte(2) or 0
   eq(bit.bor(bit.lshift(hi, 8), lo), 1000)
+  eq(is_closed, true)
+end
+
+T['rejects unmasked client frames with Close code 1002 and disconnects'] = function()
+  local ws = connect_ws()
+  ws.send_raw(ws_server.encode_frame(0x2, 'unmasked-client-payload'))
+
+  local close_frame = ws.recv_frame()
+  local is_closed = ws.wait_closed()
+  ws.close()
+
+  eq(close_frame ~= nil, true)
+  ---@cast close_frame WtrWsFrame
+  eq(close_frame.opcode, 0x8)
+  local hi = close_frame.payload:byte(1) or 0
+  local lo = close_frame.payload:byte(2) or 0
+  eq(bit.bor(bit.lshift(hi, 8), lo), 1002)
+  eq(is_closed, true)
+end
+
+T['rejects non-minimal extended length frames with Close code 1002 and disconnects'] = function()
+  local ws = connect_ws()
+  -- Masked binary frame using 16-bit extended length (126) for a 2-byte payload
+  local non_minimal = string.char(0x82, bit.bor(0x80, 126), 0x00, 0x02, 0x11, 0x22, 0x33, 0x44, 0x70, 0x4b)
+  ws.send_raw(non_minimal)
+
+  local close_frame = ws.recv_frame()
+  local is_closed = ws.wait_closed()
+  ws.close()
+
+  eq(close_frame ~= nil, true)
+  ---@cast close_frame WtrWsFrame
+  eq(close_frame.opcode, 0x8)
+  local hi = close_frame.payload:byte(1) or 0
+  local lo = close_frame.payload:byte(2) or 0
+  eq(bit.bor(bit.lshift(hi, 8), lo), 1002)
+  eq(is_closed, true)
+end
+
+T['reassembles fragmented binary messages with interleaved ping'] = function()
+  local ws = connect_ws()
+
+  ws.send(0x2, 'chunk-1:', false)
+  ws.send(0x9, 'mid-ping', true)
+  ws.send(0x0, 'chunk-2:', false)
+  ws.send(0x0, 'chunk-3', true)
+
+  local pong = ws.recv_frame()
+  local echoed = ws.recv_frame()
+  ws.close()
+
+  eq(pong ~= nil, true)
+  ---@cast pong WtrWsFrame
+  eq(pong.opcode, 0xA)
+  eq(pong.payload, 'mid-ping')
+
+  eq(echoed ~= nil, true)
+  ---@cast echoed WtrWsFrame
+  eq(echoed.opcode, 0x2)
+  eq(echoed.payload, 'chunk-1:chunk-2:chunk-3')
+end
+
+T['rejects unexpected continuation frame with Close code 1002 and disconnects'] = function()
+  local ws = connect_ws()
+  ws.send(0x0, 'orphan-continuation', true)
+
+  local close_frame = ws.recv_frame()
+  local is_closed = ws.wait_closed()
+  ws.close()
+
+  eq(close_frame ~= nil, true)
+  ---@cast close_frame WtrWsFrame
+  eq(close_frame.opcode, 0x8)
+  local hi = close_frame.payload:byte(1) or 0
+  local lo = close_frame.payload:byte(2) or 0
+  eq(bit.bor(bit.lshift(hi, 8), lo), 1002)
+  eq(is_closed, true)
+end
+
+T['rejects new data frame during incomplete fragmented message with Close code 1002'] = function()
+  local ws = connect_ws()
+  ws.send(0x2, 'start', false)
+  ws.send(0x2, 'interleaved-data', true)
+
+  local close_frame = ws.recv_frame()
+  local is_closed = ws.wait_closed()
+  ws.close()
+
+  eq(close_frame ~= nil, true)
+  ---@cast close_frame WtrWsFrame
+  eq(close_frame.opcode, 0x8)
+  local hi = close_frame.payload:byte(1) or 0
+  local lo = close_frame.payload:byte(2) or 0
+  eq(bit.bor(bit.lshift(hi, 8), lo), 1002)
+  eq(is_closed, true)
+end
+
+T['rejects 1-byte Close payload with Close code 1002 and disconnects'] = function()
+  local ws = connect_ws()
+  ws.send(0x8, 'x')
+
+  local close_frame = ws.recv_frame()
+  local is_closed = ws.wait_closed()
+  ws.close()
+
+  eq(close_frame ~= nil, true)
+  ---@cast close_frame WtrWsFrame
+  eq(close_frame.opcode, 0x8)
+  local hi = close_frame.payload:byte(1) or 0
+  local lo = close_frame.payload:byte(2) or 0
+  eq(bit.bor(bit.lshift(hi, 8), lo), 1002)
+  eq(is_closed, true)
+end
+
+T['rejects forbidden Close status code 1005 with Close code 1002 and disconnects'] = function()
+  local ws = connect_ws()
+  ws.send(0x8, string.char(0x03, 0xed)) -- 1005 (forbidden on the wire)
+
+  local close_frame = ws.recv_frame()
+  local is_closed = ws.wait_closed()
+  ws.close()
+
+  eq(close_frame ~= nil, true)
+  ---@cast close_frame WtrWsFrame
+  eq(close_frame.opcode, 0x8)
+  local hi = close_frame.payload:byte(1) or 0
+  local lo = close_frame.payload:byte(2) or 0
+  eq(bit.bor(bit.lshift(hi, 8), lo), 1002)
+  eq(is_closed, true)
+end
+
+T['rejects Close frame with invalid UTF-8 reason with Close code 1007 and disconnects'] = function()
+  local ws = connect_ws()
+  ws.send(0x8, string.char(0x03, 0xe8, 0xff, 0xfe)) -- 1000 + invalid UTF-8
+
+  local close_frame = ws.recv_frame()
+  local is_closed = ws.wait_closed()
+  ws.close()
+
+  eq(close_frame ~= nil, true)
+  ---@cast close_frame WtrWsFrame
+  eq(close_frame.opcode, 0x8)
+  local hi = close_frame.payload:byte(1) or 0
+  local lo = close_frame.payload:byte(2) or 0
+  eq(bit.bor(bit.lshift(hi, 8), lo), 1007)
   eq(is_closed, true)
 end
 

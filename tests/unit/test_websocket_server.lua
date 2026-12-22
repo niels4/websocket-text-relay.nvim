@@ -1,3 +1,4 @@
+local bit = require('bit')
 local buffer = require('string.buffer')
 local MiniTest = require('mini.test')
 local http_server = require('websocket-text-relay.websocket.http-server')
@@ -99,6 +100,84 @@ T['is_upgrade_request rejects non-upgrade HTTP requests'] = function()
   eq(http_server.is_upgrade_request(req), false)
 end
 
+T['validate_upgrade_request rejects missing or duplicate Host header with 400'] = function()
+  local missing_host = table.concat({
+    'GET / HTTP/1.1',
+    'Upgrade: websocket',
+    'Connection: Upgrade',
+    'Sec-WebSocket-Version: 13',
+    'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+    '',
+    '',
+  }, '\r\n')
+  local req1 = http_server.parse_http_request(missing_host)
+  eq(req1 ~= nil, true)
+  ---@cast req1 WtrHttpRequest
+  local rej1 = http_server.validate_upgrade_request(req1)
+  eq(rej1 ~= nil, true)
+  ---@cast rej1 WtrHttpRejection
+  eq(rej1.status, '400 Bad Request')
+
+  local dup_host = table.concat({
+    'GET / HTTP/1.1',
+    'Host: 127.0.0.1:38379',
+    'Host: localhost:38379',
+    'Upgrade: websocket',
+    'Connection: Upgrade',
+    'Sec-WebSocket-Version: 13',
+    'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+    '',
+    '',
+  }, '\r\n')
+  local req2 = http_server.parse_http_request(dup_host)
+  eq(req2 ~= nil, true)
+  ---@cast req2 WtrHttpRequest
+  local rej2 = http_server.validate_upgrade_request(req2)
+  eq(rej2 ~= nil, true)
+  ---@cast rej2 WtrHttpRejection
+  eq(rej2.status, '400 Bad Request')
+end
+
+T['validate_upgrade_request accepts comma-separated Upgrade and duplicate Connection headers'] = function()
+  local raw = table.concat({
+    'GET / HTTP/1.1',
+    'Host: 127.0.0.1:38379',
+    'Upgrade: h2c, WebSocket',
+    'Connection: Upgrade',
+    'Connection: keep-alive',
+    'Sec-WebSocket-Version: 13',
+    'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+    '',
+    '',
+  }, '\r\n')
+  local req = http_server.parse_http_request(raw)
+  eq(req ~= nil, true)
+  ---@cast req WtrHttpRequest
+  eq(req.headers['connection'], 'Upgrade, keep-alive')
+  eq(http_server.validate_upgrade_request(req), nil)
+end
+
+T['validate_upgrade_request rejects Sec-WebSocket-Key with non-zero base64 padding bits'] = function()
+  -- 22nd character 'B' (000001) has non-zero low padding bits for a 16-byte base64 value
+  local raw = table.concat({
+    'GET / HTTP/1.1',
+    'Host: 127.0.0.1:38379',
+    'Upgrade: websocket',
+    'Connection: Upgrade',
+    'Sec-WebSocket-Version: 13',
+    'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZB==',
+    '',
+    '',
+  }, '\r\n')
+  local req = http_server.parse_http_request(raw)
+  eq(req ~= nil, true)
+  ---@cast req WtrHttpRequest
+  local rej = http_server.validate_upgrade_request(req)
+  eq(rej ~= nil, true)
+  ---@cast rej WtrHttpRejection
+  eq(rej.status, '400 Bad Request')
+end
+
 T['http_server upgrades split request with 101 and passes leftover bytes to on_upgrade'] = function()
   ---@type WtrHttpRequest?
   local captured_req = nil
@@ -188,6 +267,234 @@ T['decode_frame_buffer decodes split and back-to-back frames from string.buffer'
   ---@cast decoded2 WtrWsFrame
   eq(decoded2.payload, 'second')
   eq(#rx, 0)
+end
+
+---Build a masked WebSocket frame for unit tests (payload < 126 bytes).
+---@param fin boolean
+---@param opcode integer
+---@param payload string
+---@return string
+local function build_masked_frame(fin, opcode, payload)
+  local m1, m2, m3, m4 = 0x12, 0x34, 0x56, 0x78
+  local mask = { m1, m2, m3, m4 }
+  local b1 = bit.bor(fin and 0x80 or 0x00, bit.band(opcode, 0x0f))
+  local b2 = bit.bor(0x80, #payload)
+  ---@type string[]
+  local masked = {}
+  for i = 1, #payload do
+    local b = payload:byte(i) or 0
+    local m = mask[((i - 1) % 4) + 1] or 0
+    masked[i] = string.char(bit.bxor(b, m))
+  end
+  return string.char(b1, b2, m1, m2, m3, m4) .. table.concat(masked)
+end
+
+T['decode_frame_buffer enforces masking when require_masked is true'] = function()
+  local unmasked = ws_server.encode_frame(0x2, 'hello')
+
+  local rx_strict = buffer.new(32)
+  rx_strict:put(unmasked)
+  local frame, err = ws_server.decode_frame_buffer(rx_strict, true)
+  eq(frame, nil)
+  eq(err, 1002)
+
+  local rx_masked = buffer.new(32)
+  rx_masked:put(build_masked_frame(true, 0x2, 'hello'))
+  local ok_frame, ok_err = ws_server.decode_frame_buffer(rx_masked, true)
+  eq(ok_err, nil)
+  eq(ok_frame ~= nil, true)
+  ---@cast ok_frame WtrWsFrame
+  eq(ok_frame.masked, true)
+  eq(ok_frame.payload, 'hello')
+end
+
+T['decode_frame_buffer rejects non-minimal length encodings and MSB-set 64-bit length'] = function()
+  -- 16-bit extended length used for 125 bytes (should be inline)
+  local rx_126 = buffer.new(32)
+  rx_126:put(string.char(0x82, 126, 0x00, 125))
+  local f1, e1 = ws_server.decode_frame_buffer(rx_126)
+  eq(f1, nil)
+  eq(e1, 1002)
+
+  -- 64-bit extended length used for 65535 bytes (should use 126)
+  local rx_127 = buffer.new(32)
+  rx_127:put(string.char(0x82, 127, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff))
+  local f2, e2 = ws_server.decode_frame_buffer(rx_127)
+  eq(f2, nil)
+  eq(e2, 1002)
+
+  -- 64-bit extended length with MSB set (invalid per RFC 6455 Section 5.2)
+  local rx_msb = buffer.new(32)
+  rx_msb:put(string.char(0x82, 127, 0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00))
+  local f3, e3 = ws_server.decode_frame_buffer(rx_msb)
+  eq(f3, nil)
+  eq(e3, 1002)
+
+  -- 64-bit extended length >= 4 GiB with MSB clear -> 1009 Message Too Big
+  local rx_huge = buffer.new(32)
+  rx_huge:put(string.char(0x82, 127, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00))
+  local f4, e4 = ws_server.decode_frame_buffer(rx_huge)
+  eq(f4, nil)
+  eq(e4, 1009)
+end
+
+T['decode_frame_buffer rejects reserved opcodes with 1002'] = function()
+  local rx_data = buffer.new(16)
+  rx_data:put(string.char(0x83, 0x00))
+  local f1, e1 = ws_server.decode_frame_buffer(rx_data)
+  eq(f1, nil)
+  eq(e1, 1002)
+
+  local rx_ctrl = buffer.new(16)
+  rx_ctrl:put(string.char(0x8B, 0x00))
+  local f2, e2 = ws_server.decode_frame_buffer(rx_ctrl)
+  eq(f2, nil)
+  eq(e2, 1002)
+end
+
+T['new_message_assembler reassembles fragmented messages with empty fragments and interleaved control frames'] = function()
+  local assembler = ws_server.new_message_assembler()
+
+  local m1, e1 = assembler.push({ fin = false, opcode = 0x2, masked = true, payload = 'hel' })
+  eq(m1, nil)
+  eq(e1, nil)
+  eq(assembler.in_progress(), true)
+
+  -- Interleaved Ping passes through without disturbing the in-progress message
+  local ping, ping_err = assembler.push({ fin = true, opcode = 0x9, masked = true, payload = 'hb' })
+  eq(ping_err, nil)
+  eq(ping, { opcode = 0x9, payload = 'hb' })
+  eq(assembler.in_progress(), true)
+
+  -- Empty continuation fragment is allowed
+  local m2, e2 = assembler.push({ fin = false, opcode = 0x0, masked = true, payload = '' })
+  eq(m2, nil)
+  eq(e2, nil)
+
+  local m3, e3 = assembler.push({ fin = false, opcode = 0x0, masked = true, payload = 'lo ' })
+  eq(m3, nil)
+  eq(e3, nil)
+
+  -- Interleaved Pong also passes through
+  local pong, pong_err = assembler.push({ fin = true, opcode = 0xA, masked = true, payload = '' })
+  eq(pong_err, nil)
+  eq(pong, { opcode = 0xA, payload = '' })
+  eq(assembler.in_progress(), true)
+
+  -- Final continuation frame completes the message and resets state
+  local done, done_err = assembler.push({ fin = true, opcode = 0x0, masked = true, payload = 'world' })
+  eq(done_err, nil)
+  eq(done, { opcode = 0x2, payload = 'hello world' })
+  eq(assembler.in_progress(), false)
+
+  -- Subsequent unfragmented message works cleanly
+  local next_msg, next_err = assembler.push({ fin = true, opcode = 0x2, masked = true, payload = 'after' })
+  eq(next_err, nil)
+  eq(next_msg, { opcode = 0x2, payload = 'after' })
+end
+
+T['new_message_assembler handles all-empty fragmented messages'] = function()
+  local assembler = ws_server.new_message_assembler()
+
+  local m1, e1 = assembler.push({ fin = false, opcode = 0x2, masked = true, payload = '' })
+  eq(m1, nil)
+  eq(e1, nil)
+
+  local m2, e2 = assembler.push({ fin = true, opcode = 0x0, masked = true, payload = '' })
+  eq(e2, nil)
+  eq(m2, { opcode = 0x2, payload = '' })
+  eq(assembler.in_progress(), false)
+end
+
+T['new_message_assembler rejects unexpected continuation frame with 1002'] = function()
+  local assembler = ws_server.new_message_assembler()
+
+  local msg, err = assembler.push({ fin = true, opcode = 0x0, masked = true, payload = 'orphan' })
+  eq(msg, nil)
+  eq(err, 1002)
+end
+
+T['new_message_assembler rejects new data frame during incomplete fragmented message with 1002'] = function()
+  local assembler = ws_server.new_message_assembler()
+
+  local m1, e1 = assembler.push({ fin = false, opcode = 0x2, masked = true, payload = 'part1' })
+  eq(m1, nil)
+  eq(e1, nil)
+
+  local m2, e2 = assembler.push({ fin = true, opcode = 0x2, masked = true, payload = 'interrupt' })
+  eq(m2, nil)
+  eq(e2, 1002)
+  eq(assembler.in_progress(), false)
+
+  -- Interleaving a text data frame during a binary fragment is also 1002
+  assembler.push({ fin = false, opcode = 0x2, masked = true, payload = 'part1' })
+  local m3, e3 = assembler.push({ fin = true, opcode = 0x1, masked = true, payload = 'text' })
+  eq(m3, nil)
+  eq(e3, 1002)
+  eq(assembler.in_progress(), false)
+end
+
+T['new_message_assembler rejects fragmented message exceeding max_bytes with 1009'] = function()
+  local assembler = ws_server.new_message_assembler(10)
+
+  local m1, e1 = assembler.push({ fin = false, opcode = 0x2, masked = true, payload = '123456' })
+  eq(m1, nil)
+  eq(e1, nil)
+
+  local m2, e2 = assembler.push({ fin = true, opcode = 0x0, masked = true, payload = '78901' })
+  eq(m2, nil)
+  eq(e2, 1009)
+  eq(assembler.in_progress(), false)
+end
+
+---@param code integer
+---@param reason? string
+---@return string
+local function close_payload(code, reason)
+  return string.char(bit.band(bit.rshift(code, 8), 0xff), bit.band(code, 0xff)) .. (reason or '')
+end
+
+T['parse_close_payload accepts empty payload and valid RFC 6455 close codes with valid UTF-8 reason'] = function()
+  local c0, e0 = ws_server.parse_close_payload('')
+  eq(c0, 1000)
+  eq(e0, nil)
+
+  local valid_codes = { 1000, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011, 3000, 4000, 4999 }
+  for _, code in ipairs(valid_codes) do
+    local c, e = ws_server.parse_close_payload(close_payload(code, 'bye café ✓ 🚀'))
+    eq(c, code)
+    eq(e, nil)
+  end
+end
+
+T['parse_close_payload rejects 1-byte payload and forbidden status codes with 1002'] = function()
+  local c1, e1 = ws_server.parse_close_payload('x')
+  eq(c1, nil)
+  eq(e1, 1002)
+
+  local invalid_codes = { 0, 999, 1004, 1005, 1006, 1012, 1015, 1016, 2999, 5000, 65535 }
+  for _, code in ipairs(invalid_codes) do
+    local c, e = ws_server.parse_close_payload(close_payload(code))
+    eq(c, nil)
+    eq(e, 1002)
+  end
+end
+
+T['parse_close_payload rejects invalid UTF-8 reason strings with 1007'] = function()
+  local bad_reasons = {
+    '\xff', -- invalid byte
+    '\xc0\xaf', -- overlong 2-byte sequence
+    '\xe0\x80\xaf', -- overlong 3-byte sequence
+    '\xed\xa0\x80', -- UTF-16 surrogate U+D800
+    '\xf4\x90\x80\x80', -- code point > U+10FFFF
+    '\xe2\x82', -- truncated 3-byte sequence
+    'ok\x80', -- stray continuation byte
+  }
+  for _, reason in ipairs(bad_reasons) do
+    local c, e = ws_server.parse_close_payload(close_payload(1000, reason))
+    eq(c, nil)
+    eq(e, 1007)
+  end
 end
 
 return T

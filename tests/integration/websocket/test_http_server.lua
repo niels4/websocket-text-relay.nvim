@@ -206,4 +206,74 @@ T['upgrades valid WebSocket request with 101 and RFC 6455 Sec-WebSocket-Accept']
   eq(received:find('Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n', 1, true) ~= nil, true)
 end
 
+---Send a raw HTTP request over TCP and return the response head.
+---@param raw_req string
+---@return string
+local function send_raw_http(raw_req)
+  local client = assert(vim.uv.new_tcp(), 'failed to create tcp handle')
+  local received = ''
+  local done = false
+
+  client:connect('127.0.0.1', port, function(connect_err)
+    assert(not connect_err, 'failed to connect to server')
+    client:read_start(function(read_err, chunk)
+      if read_err or not chunk then
+        done = true
+        if not client:is_closing() then
+          client:close()
+        end
+        return
+      end
+      received = received .. chunk
+      if received:find('\r\n\r\n', 1, true) then
+        done = true
+        if not client:is_closing() then
+          client:read_stop()
+          client:close()
+        end
+      end
+    end)
+    client:write(raw_req)
+  end)
+
+  vim.wait(2000, function()
+    return done
+  end, 10)
+
+  return received
+end
+
+T['rejects upgrade request missing Host header with 400'] = function()
+  local req = table.concat({
+    'GET / HTTP/1.1',
+    'Connection: Upgrade',
+    'Upgrade: websocket',
+    'Sec-WebSocket-Version: 13',
+    'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+    '',
+    '',
+  }, '\r\n')
+
+  local resp = send_raw_http(req)
+  eq(vim.startswith(resp, 'HTTP/1.1 400 Bad Request\r\n'), true)
+end
+
+T['upgrades request with multi-token Upgrade header and duplicate Connection lines'] = function()
+  local req = table.concat({
+    'GET / HTTP/1.1',
+    'Host: 127.0.0.1:' .. tostring(port),
+    'Connection: Upgrade',
+    'Connection: keep-alive',
+    'Upgrade: h2c, websocket',
+    'Sec-WebSocket-Version: 13',
+    'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+    '',
+    '',
+  }, '\r\n')
+
+  local resp = send_raw_http(req)
+  eq(vim.startswith(resp, 'HTTP/1.1 101 Switching Protocols\r\n'), true)
+  eq(resp:find('Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n', 1, true) ~= nil, true)
+end
+
 return T

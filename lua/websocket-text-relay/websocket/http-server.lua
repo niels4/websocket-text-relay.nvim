@@ -185,7 +185,14 @@ M.parse_http_request = function(raw)
     for line in (rest .. '\r\n'):gmatch('(.-)\r\n') do
       local name, value = line:match('^([^:]+):%s*(.-)%s*$')
       if name and value then
-        headers[name:lower()] = value
+        local key = name:lower()
+        ---@type string?
+        local existing = headers[key]
+        if existing then
+          headers[key] = existing .. ', ' .. value
+        else
+          headers[key] = value
+        end
       end
     end
   end
@@ -199,14 +206,15 @@ M.parse_http_request = function(raw)
   }
 end
 
----@param connection? string
+---@param header_value? string
+---@param expected string Lowercase token to match.
 ---@return boolean
-local function has_upgrade_token(connection)
-  if not connection then
+local function has_header_token(header_value, expected)
+  if not header_value then
     return false
   end
-  for token in connection:lower():gmatch('[^,]+') do
-    if token:match('^%s*(.-)%s*$') == 'upgrade' then
+  for token in header_value:lower():gmatch('[^,]+') do
+    if token:match('^%s*(.-)%s*$') == expected then
       return true
     end
   end
@@ -233,8 +241,15 @@ M.validate_upgrade_request = function(req)
     }
   end
 
-  local upgrade = req.headers['upgrade']
-  if not upgrade or upgrade:lower() ~= 'websocket' or not has_upgrade_token(req.headers['connection']) then
+  local host = req.headers['host']
+  if not host or host == '' or host:find('[%s,]') then
+    return {
+      status = '400 Bad Request',
+      body = 'Missing or invalid Host header\n',
+    }
+  end
+
+  if not has_header_token(req.headers['upgrade'], 'websocket') or not has_header_token(req.headers['connection'], 'upgrade') then
     return {
       status = '426 Upgrade Required',
       body = 'Expected WebSocket upgrade request\n',
@@ -251,7 +266,7 @@ M.validate_upgrade_request = function(req)
   end
 
   local key = req.headers['sec-websocket-key']
-  if not key or #key ~= 24 or not key:match('^[A-Za-z0-9+/]+==$') then
+  if not key or #key ~= 24 or not key:match('^[A-Za-z0-9+/]+[AQgw]==$') then
     return {
       status = '400 Bad Request',
       body = 'Missing or invalid Sec-WebSocket-Key\n',
