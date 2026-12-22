@@ -101,105 +101,16 @@ M.encode_close_frame = function(code, reason)
   return M.encode_frame(OPCODE_CLOSE, payload)
 end
 
----Validate a strict RFC 3629 UTF-8 byte sequence starting at `start_pos`.
----@param s string
----@param start_pos? integer 1-based start index (defaults to 1).
----@return boolean
-local function is_valid_utf8(s, start_pos)
-  local len = #s
-  local i = start_pos or 1
-  while i <= len do
-    local b1 = s:byte(i) or 0
-    if b1 <= 0x7f then
-      i = i + 1
-    elseif b1 >= 0xc2 and b1 <= 0xdf then
-      if i + 1 > len then
-        return false
-      end
-      local b2 = s:byte(i + 1) or 0
-      if b2 < 0x80 or b2 > 0xbf then
-        return false
-      end
-      i = i + 2
-    elseif b1 == 0xe0 then
-      if i + 2 > len then
-        return false
-      end
-      local b2 = s:byte(i + 1) or 0
-      local b3 = s:byte(i + 2) or 0
-      if b2 < 0xa0 or b2 > 0xbf or b3 < 0x80 or b3 > 0xbf then
-        return false
-      end
-      i = i + 3
-    elseif (b1 >= 0xe1 and b1 <= 0xec) or b1 == 0xee or b1 == 0xef then
-      if i + 2 > len then
-        return false
-      end
-      local b2 = s:byte(i + 1) or 0
-      local b3 = s:byte(i + 2) or 0
-      if b2 < 0x80 or b2 > 0xbf or b3 < 0x80 or b3 > 0xbf then
-        return false
-      end
-      i = i + 3
-    elseif b1 == 0xed then
-      if i + 2 > len then
-        return false
-      end
-      local b2 = s:byte(i + 1) or 0
-      local b3 = s:byte(i + 2) or 0
-      if b2 < 0x80 or b2 > 0x9f or b3 < 0x80 or b3 > 0xbf then
-        return false
-      end
-      i = i + 3
-    elseif b1 == 0xf0 then
-      if i + 3 > len then
-        return false
-      end
-      local b2 = s:byte(i + 1) or 0
-      local b3 = s:byte(i + 2) or 0
-      local b4 = s:byte(i + 3) or 0
-      if b2 < 0x90 or b2 > 0xbf or b3 < 0x80 or b3 > 0xbf or b4 < 0x80 or b4 > 0xbf then
-        return false
-      end
-      i = i + 4
-    elseif b1 >= 0xf1 and b1 <= 0xf3 then
-      if i + 3 > len then
-        return false
-      end
-      local b2 = s:byte(i + 1) or 0
-      local b3 = s:byte(i + 2) or 0
-      local b4 = s:byte(i + 3) or 0
-      if b2 < 0x80 or b2 > 0xbf or b3 < 0x80 or b3 > 0xbf or b4 < 0x80 or b4 > 0xbf then
-        return false
-      end
-      i = i + 4
-    elseif b1 == 0xf4 then
-      if i + 3 > len then
-        return false
-      end
-      local b2 = s:byte(i + 1) or 0
-      local b3 = s:byte(i + 2) or 0
-      local b4 = s:byte(i + 3) or 0
-      if b2 < 0x80 or b2 > 0x8f or b3 < 0x80 or b3 > 0xbf or b4 < 0x80 or b4 > 0xbf then
-        return false
-      end
-      i = i + 4
-    else
-      return false
-    end
-  end
-  return true
-end
-
 ---@param code integer
 ---@return boolean
 local function is_valid_close_code(code)
   return (code >= 1000 and code <= 1003) or (code >= 1007 and code <= 1011) or (code >= 3000 and code <= 4999)
 end
 
----Parse and validate a WebSocket Close frame payload (RFC 6455 Sections 5.5.1, 7.4.1, 7.4.2).
+---Parse and validate a WebSocket Close frame payload (length and RFC 6455 status code).
 ---Returns `(code, nil)` when valid (an empty payload yields `1000`),
----or `(nil, err_code)` on error (`1002` for invalid length or status code, `1007` for invalid UTF-8 reason).
+---or `(nil, 1002)` on invalid length or forbidden status code.
+---Reason bytes are ignored since the connection is binary-only and already closing.
 ---@param payload string
 ---@return integer? close_code
 ---@return integer? err_code
@@ -217,10 +128,6 @@ M.parse_close_payload = function(payload)
   local code = bit.bor(bit.lshift(hi, 8), lo)
   if not is_valid_close_code(code) then
     return nil, 1002
-  end
-
-  if len > 2 and not is_valid_utf8(payload, 3) then
-    return nil, 1007
   end
 
   return code, nil

@@ -401,21 +401,4 @@ T['rejects forbidden Close status code 1005 with Close code 1002 and disconnects
   eq(is_closed, true)
 end
 
-T['rejects Close frame with invalid UTF-8 reason with Close code 1007 and disconnects'] = function()
-  local ws = connect_ws()
-  ws.send(0x8, string.char(0x03, 0xe8, 0xff, 0xfe)) -- 1000 + invalid UTF-8
-
-  local close_frame = ws.recv_frame()
-  local is_closed = ws.wait_closed()
-  ws.close()
-
-  eq(close_frame ~= nil, true)
-  ---@cast close_frame WtrWsFrame
-  eq(close_frame.opcode, 0x8)
-  local hi = close_frame.payload:byte(1) or 0
-  local lo = close_frame.payload:byte(2) or 0
-  eq(bit.bor(bit.lshift(hi, 8), lo), 1007)
-  eq(is_closed, true)
-end
-
 return T
