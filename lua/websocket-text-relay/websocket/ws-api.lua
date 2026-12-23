@@ -1,4 +1,5 @@
 local message_parser = require('websocket-text-relay.websocket.message-parser')
+local state = require('websocket-text-relay.websocket.state')
 
 local REQUEST_API_CODES = message_parser.REQUEST_API_CODES
 
@@ -19,14 +20,6 @@ local LOG_LEVELS = {
   ERROR = 0x03,
 }
 
----@class WsApiClient
----@field send fun(payload: string)
----@field name string
----@field is_editor boolean
-
----@type table<uv.uv_tcp_t, WsApiClient>
-local clients = {}
-
 ---@param apiClient WsApiClient
 ---@param level integer
 ---@param msg string
@@ -37,7 +30,7 @@ end
 ---@param client uv.uv_tcp_t
 ---@param msg WsInitMessage
 local function init(client, msg)
-  local apiClient = clients[client]
+  local apiClient = state.clients[client]
   apiClient.is_editor = msg.is_editor
   apiClient.name = msg.name
 end
@@ -45,19 +38,19 @@ end
 ---@param client uv.uv_tcp_t
 ---@param msg WsEchoRequestMessage
 local function echo_request(client, msg)
-  clients[client].send(string.char(RESPONSE_API_CODES.ECHO_RESPONSE) .. msg.raw_message:sub(msg.data_offset))
+  state.clients[client].send(string.char(RESPONSE_API_CODES.ECHO_RESPONSE) .. msg.raw_message:sub(msg.data_offset))
 end
 
 ---@param client uv.uv_tcp_t
 ---@param msg WsRequestMessage
 local function not_implemented(client, msg)
-  send_log(clients[client], LOG_LEVELS.ERROR, ('Unsupported api_code: 0x%02X'):format(msg.api_code))
+  send_log(state.clients[client], LOG_LEVELS.ERROR, ('Unsupported api_code: 0x%02X'):format(msg.api_code))
 end
 
 ---@param client uv.uv_tcp_t
 ---@param send fun(payload: string)
 M.on_connect = function(client, send)
-  clients[client] = {
+  state.clients[client] = {
     send = send,
     name = '',
     is_editor = false,
@@ -66,13 +59,13 @@ end
 
 ---@param client uv.uv_tcp_t
 M.on_disconnect = function(client)
-  clients[client] = nil
+  state.clients[client] = nil
 end
 
 ---@param client uv.uv_tcp_t
 ---@param message string
 M.on_message = function(client, message)
-  local apiClient = clients[client]
+  local apiClient = state.clients[client]
   if not apiClient then
     return
   end
@@ -99,7 +92,7 @@ M.on_message = function(client, message)
 end
 
 M.on_server_stop = function()
-  clients = {}
+  state.clear()
 end
 
 return M
