@@ -32,6 +32,7 @@ end
 local function init(client, msg)
   local apiClient = state.clients[client]
   apiClient.is_editor = msg.is_editor
+  apiClient.pid = msg.pid
   apiClient.name = msg.name
 end
 
@@ -51,6 +52,7 @@ end
 ---@param send fun(payload: string)
 M.on_connect = function(client, send)
   state.clients[client] = {
+    id = state.next_client_id(),
     send = send,
     name = '',
     is_editor = false,

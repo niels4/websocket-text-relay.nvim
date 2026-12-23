@@ -11,6 +11,24 @@ local function u16_be(n)
   return string.char(bit.band(bit.rshift(n, 8), 0xff), bit.band(n, 0xff))
 end
 
+---@param n integer
+---@return string
+local function u32_be(n)
+  local b1 = math.floor(n / 0x1000000) % 0x100
+  local b2 = math.floor(n / 0x10000) % 0x100
+  local b3 = math.floor(n / 0x100) % 0x100
+  local b4 = n % 0x100
+  return string.char(b1, b2, b3, b4)
+end
+
+---@param is_editor integer
+---@param pid integer
+---@param name? string
+---@return string
+local function encode_init(is_editor, pid, name)
+  return string.char(CODES.INIT, is_editor) .. u32_be(pid) .. (name or '')
+end
+
 local T = MiniTest.new_set()
 
 T['dispatch'] = MiniTest.new_set()
@@ -31,50 +49,96 @@ end
 
 T['INIT'] = MiniTest.new_set()
 
-T['INIT']['parses watcher with empty name'] = function()
-  local parsed, err = message_parser.parse(string.char(CODES.INIT, 0))
-  eq(err, nil)
-  eq(parsed, {
-    api_code = CODES.INIT,
-    is_editor = false,
-    name = '',
-  })
+T['INIT']['parses watcher and editor with pid=0 as absent pid'] = function()
+  local cases = {
+    { is_editor = 0, expected = false, name = '' },
+    { is_editor = 0, expected = false, name = 'watcher' },
+    { is_editor = 1, expected = true, name = '' },
+    { is_editor = 1, expected = true, name = 'nvim' },
+  }
+
+  for _, case in ipairs(cases) do
+    local parsed, err = message_parser.parse(encode_init(case.is_editor, 0, case.name))
+    eq(err, nil)
+    eq(parsed, {
+      api_code = CODES.INIT,
+      is_editor = case.expected,
+      name = case.name,
+    })
+    eq(parsed ~= nil and parsed.pid, nil)
+  end
 end
 
-T['INIT']['parses editor with ASCII and multibyte UTF-8 name'] = function()
+T['INIT']['parses typical positive PIDs and ASCII/multibyte UTF-8 name'] = function()
   local name = 'neovim-日本語-🚀'
-  local parsed, err = message_parser.parse(string.char(CODES.INIT, 1) .. name)
-  eq(err, nil)
-  eq(parsed, {
-    api_code = CODES.INIT,
-    is_editor = true,
-    name = name,
-  })
+  for _, pid in ipairs({ 1, 12345, 65536 }) do
+    local parsed, err = message_parser.parse(encode_init(1, pid, name))
+    eq(err, nil)
+    eq(parsed, {
+      api_code = CODES.INIT,
+      is_editor = true,
+      pid = pid,
+      name = name,
+    })
+  end
+end
+
+T['INIT']['parses high-bit unsigned u32 PIDs without signed overflow'] = function()
+  for _, pid in ipairs({ 0x80000000, 0xFFFFFFFF }) do
+    local parsed, err = message_parser.parse(encode_init(1, pid, 'high-pid'))
+    eq(err, nil)
+    eq(parsed, {
+      api_code = CODES.INIT,
+      is_editor = true,
+      pid = pid,
+      name = 'high-pid',
+    })
+  end
 end
 
 T['INIT']['accepts exact 256-byte name and rejects 257-byte name'] = function()
   local max_name = string.rep('a', 256)
-  local ok_parsed, ok_err = message_parser.parse(string.char(CODES.INIT, 1) .. max_name)
+  local ok_parsed, ok_err = message_parser.parse(encode_init(1, 42, max_name))
   eq(ok_err, nil)
   eq(ok_parsed ~= nil, true)
   ---@cast ok_parsed WsInitMessage
+  eq(ok_parsed.pid, 42)
   eq(ok_parsed.name, max_name)
 
   local too_long = string.rep('a', 257)
-  local bad_parsed, bad_err = message_parser.parse(string.char(CODES.INIT, 1) .. too_long)
+  local bad_parsed, bad_err = message_parser.parse(encode_init(1, 42, too_long))
   eq(bad_parsed, nil)
   eq(bad_err, 'Malformed INIT: name exceeds 256 bytes')
 end
 
-T['INIT']['rejects missing or invalid is_editor byte'] = function()
+T['INIT']['rejects missing is_editor byte and invalid is_editor bytes before pid length check'] = function()
   local p1, e1 = message_parser.parse(string.char(CODES.INIT))
   eq(p1, nil)
   eq(e1, 'Malformed INIT: missing is_editor byte')
 
   for _, bad_flag in ipairs({ 2, 0x7f, 0xff }) do
-    local p, e = message_parser.parse(string.char(CODES.INIT, bad_flag) .. 'nvim')
-    eq(p, nil)
-    eq(e, 'Malformed INIT: is_editor must be 0 or 1')
+    local p_short, e_short = message_parser.parse(string.char(CODES.INIT, bad_flag))
+    eq(p_short, nil)
+    eq(e_short, 'Malformed INIT: is_editor must be 0 or 1')
+
+    local p_full, e_full = message_parser.parse(encode_init(bad_flag, 123, 'nvim'))
+    eq(p_full, nil)
+    eq(e_full, 'Malformed INIT: is_editor must be 0 or 1')
+  end
+end
+
+T['INIT']['rejects truncated pid headers of lengths 2 through 5'] = function()
+  local truncated = {
+    string.char(CODES.INIT, 0),
+    string.char(CODES.INIT, 1, 0x01),
+    string.char(CODES.INIT, 0, 0x01, 0x02),
+    string.char(CODES.INIT, 1, 0x01, 0x02, 0x03),
+  }
+
+  for _, msg in ipairs(truncated) do
+    local parsed, err = message_parser.parse(msg)
+    eq(parsed, nil)
+    eq(err, 'Malformed INIT: missing pid')
   end
 end
 
@@ -96,7 +160,7 @@ T['INIT']['rejects control bytes and malformed UTF-8 in name'] = function()
   }
 
   for _, bad_name in ipairs(invalid_names) do
-    local parsed, err = message_parser.parse(string.char(CODES.INIT, 0) .. bad_name)
+    local parsed, err = message_parser.parse(encode_init(0, 0, bad_name))
     eq(parsed, nil)
     eq(err, 'Malformed INIT: name must be valid printable UTF-8')
   end

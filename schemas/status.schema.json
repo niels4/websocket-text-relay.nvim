@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/niels4/websocket-text-relay.nvim/schemas/status.schema.json",
+  "title": "WtrStatusResponse",
+  "description": "JSON response returned by GET /status on the websocket-text-relay.nvim server.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["server", "clients"],
+  "properties": {
+    "server": {
+      "type": "object",
+      "description": "Metadata about the Neovim host process running the server.",
+      "additionalProperties": false,
+      "required": ["pid"],
+      "properties": {
+        "pid": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "OS process ID of the Neovim instance hosting the server."
+        }
+      }
+    },
+    "clients": {
+      "type": "array",
+      "description": "Connected WebSocket clients, sorted ascending by monotonic connection id.",
+      "items": {
+        "$ref": "#/$defs/client"
+      }
+    }
+  },
+  "$defs": {
+    "client": {
+      "type": "object",
+      "description": "State of a connected WebSocket client.",
+      "additionalProperties": false,
+      "required": ["id", "name", "isEditor"],
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Monotonically increasing connection identifier assigned on WebSocket connect."
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Client display name from INIT (up to 256 UTF-8 bytes), or empty string before INIT."
+        },
+        "isEditor": {
+          "type": "boolean",
+          "description": "Whether the client registered as an editor via INIT."
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "Optional OS process ID reported in INIT; omitted when absent or 0."
+        }
+      }
+    }
+  }
+}

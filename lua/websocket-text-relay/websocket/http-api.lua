@@ -1,12 +1,52 @@
+local state = require('websocket-text-relay.websocket.state')
+
 local M = {}
 
 ---@alias HttpSendFn fun(data: table)
 ---@alias HttpSendErrorFn fun(code: integer, data: table)
 ---@alias HttpRouteHandler fun(send: HttpSendFn, send_error: HttpSendErrorFn)
 
+---@class StatusServerInfo
+---@field pid integer
+
+---@class StatusClientInfo
+---@field id integer
+---@field name string
+---@field isEditor boolean
+---@field pid? integer
+
+---@class StatusResponse
+---@field server StatusServerInfo
+---@field clients StatusClientInfo[]
+
 ---@param send HttpSendFn
 local function status(send)
-  send({ status = 'ok' })
+  ---@type StatusClientInfo[]
+  local clients = {}
+  for _, api_client in pairs(state.clients) do
+    ---@type StatusClientInfo
+    local entry = {
+      id = api_client.id,
+      name = api_client.name,
+      isEditor = api_client.is_editor,
+    }
+    if api_client.pid ~= nil and api_client.pid > 0 then
+      entry.pid = api_client.pid
+    end
+    table.insert(clients, entry)
+  end
+  table.sort(clients, function(a, b)
+    return a.id < b.id
+  end)
+
+  ---@type StatusResponse
+  local response = {
+    server = {
+      pid = math.floor(vim.uv.os_getpid()),
+    },
+    clients = clients,
+  }
+  send(response)
 end
 
 ---@type table<string, HttpRouteHandler?>

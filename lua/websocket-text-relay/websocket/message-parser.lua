@@ -20,6 +20,7 @@ local MAX_FILE_NAME_BYTES = 4096
 ---@class WsInitMessage
 ---@field api_code 1
 ---@field is_editor boolean
+---@field pid? integer
 ---@field name string
 
 ---@class WsWatchFileMessage
@@ -140,7 +141,17 @@ local function parse_init(message)
   if is_editor_byte ~= 0 and is_editor_byte ~= 1 then
     return nil, 'Malformed INIT: is_editor must be 0 or 1'
   end
-  local name = message:sub(3)
+  if #message < 6 then
+    return nil, 'Malformed INIT: missing pid'
+  end
+  local b1, b2, b3, b4 = message:byte(3, 6)
+  if not b1 or not b2 or not b3 or not b4 then
+    return nil, 'Malformed INIT: missing pid'
+  end
+  local pid_raw = math.floor(b1 * 0x1000000 + b2 * 0x10000 + b3 * 0x100 + b4)
+  ---@type integer?
+  local pid = pid_raw > 0 and pid_raw or nil
+  local name = message:sub(7)
   if #name > MAX_INIT_NAME_BYTES then
     return nil, ('Malformed INIT: name exceeds %d bytes'):format(MAX_INIT_NAME_BYTES)
   end
@@ -150,6 +161,7 @@ local function parse_init(message)
   return {
     api_code = REQUEST_API_CODES.INIT,
     is_editor = is_editor_byte == 1,
+    pid = pid,
     name = name,
   }, nil
 end
