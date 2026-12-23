@@ -2,6 +2,7 @@ local bit = require('bit')
 local buffer = require('string.buffer')
 local ffi = require('ffi')
 local http_server = require('websocket-text-relay.websocket.http-server')
+local ws_api = require('websocket-text-relay.websocket.api')
 
 local INITIAL_RX_BUF_BYTES = 65536
 local MAX_FRAME_BYTES = 16 * 1024 * 1024
@@ -456,6 +457,7 @@ local function handle_upgrade(client, _req, leftover)
     else
       http_server.close_client(client)
     end
+    ws_api.on_disconnect(client)
   end
 
   local function drain_frames()
@@ -489,10 +491,7 @@ local function handle_upgrade(client, _req, leftover)
         elseif msg.opcode == OPCODE_PONG then
           -- No-op on unsolicited pong.
         elseif msg.opcode == OPCODE_BINARY then
-          if not write_frame(client, OPCODE_BINARY, msg.payload) then
-            fail()
-            return
-          end
+          ws_api.on_message(client, msg.payload)
         elseif msg.opcode == OPCODE_CLOSE then
           local close_code, close_err = M.parse_close_payload(msg.payload)
           fail(close_err or close_code or 1000)
@@ -524,6 +523,10 @@ local function handle_upgrade(client, _req, leftover)
     fail()
     return
   end
+
+  ws_api.on_connect(client, function(opcode, payload)
+    write_frame(client, opcode, payload)
+  end)
 
   if #leftover > 0 then
     rx_buf:put(leftover)
@@ -567,6 +570,7 @@ end
 M.stop = function()
   local was_running = http_server.is_running()
   http_server.stop()
+  ws_api.on_server_stop()
 
   if was_running then
     vim.notify('WS Server stopped')
