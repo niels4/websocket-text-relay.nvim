@@ -1,4 +1,5 @@
 local bit = require('bit')
+local http_api = require('websocket-text-relay.websocket.http-api')
 
 local MAX_HTTP_HEADER_BYTES = 8192
 local DEFAULT_MAX_CONNECTIONS = 64
@@ -6,6 +7,18 @@ local DEFAULT_HANDSHAKE_TIMEOUT_MS = 5000
 local DEFAULT_CLOSE_TIMEOUT_MS = 1000
 local MAX_CLOSE_WRITE_QUEUE_BYTES = 8 * 1024 * 1024
 local WS_ACCEPT_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+
+---@type table<integer, string?>
+local HTTP_STATUS_TEXT = {
+  [200] = 'OK',
+  [400] = 'Bad Request',
+  [403] = 'Forbidden',
+  [404] = 'Not Found',
+  [405] = 'Method Not Allowed',
+  [500] = 'Internal Server Error',
+  [501] = 'Not Implemented',
+  [503] = 'Service Unavailable',
+}
 
 ---@class HttpServerOpts
 ---@field host string
@@ -260,13 +273,14 @@ end
 
 ---@param handle uv.uv_tcp_t
 ---@param status string
+---@param content_type string
 ---@param body string
 ---@param extra_headers? string[]
 ---@param close_timeout_ms? integer
-local function send_http_error(handle, status, body, extra_headers, close_timeout_ms)
+local function send_http_response(handle, status, content_type, body, extra_headers, close_timeout_ms)
   local lines = {
     'HTTP/1.1 ' .. status,
-    'Content-Type: text/plain; charset=utf-8',
+    'Content-Type: ' .. content_type,
     'Content-Length: ' .. tostring(#body),
     'Connection: close',
   }
@@ -277,6 +291,15 @@ local function send_http_error(handle, status, body, extra_headers, close_timeou
   end
   local response = table.concat(lines, '\r\n') .. '\r\n\r\n' .. body
   M.write_and_close(handle, response, close_timeout_ms)
+end
+
+---@param handle uv.uv_tcp_t
+---@param status string
+---@param body string
+---@param extra_headers? string[]
+---@param close_timeout_ms? integer
+local function send_http_error(handle, status, body, extra_headers, close_timeout_ms)
+  send_http_response(handle, status, 'text/plain; charset=utf-8', body, extra_headers, close_timeout_ms)
 end
 
 ---Parse raw HTTP/1.1 request head (up to `\r\n\r\n`) into method, target, version, and lowercased headers.
@@ -506,11 +529,11 @@ end
 ---@param req WtrHttpRequest
 ---@param compiled? WtrCompiledHttpPolicy
 ---@return WtrHttpRejection?
-local function validate_with_compiled(req, compiled)
+local function validate_http_policy(req, compiled)
   if req.method ~= 'GET' then
     return {
       status = '405 Method Not Allowed',
-      body = 'Only GET is allowed for WebSocket upgrade\n',
+      body = 'Only GET is allowed\n',
       headers = { 'Allow: GET' },
     }
   end
@@ -518,7 +541,7 @@ local function validate_with_compiled(req, compiled)
   if req.version ~= 'HTTP/1.1' then
     return {
       status = '505 HTTP Version Not Supported',
-      body = 'HTTP/1.1 is required for WebSocket upgrade\n',
+      body = 'HTTP/1.1 is required\n',
     }
   end
 
@@ -588,6 +611,12 @@ local function validate_with_compiled(req, compiled)
     end
   end
 
+  return nil
+end
+
+---@param req WtrHttpRequest
+---@return WtrHttpRejection?
+local function validate_websocket_headers(req)
   if not has_header_token(req.headers['upgrade'], 'websocket') or not has_header_token(req.headers['connection'], 'upgrade') then
     return {
       status = '426 Upgrade Required',
@@ -613,6 +642,13 @@ local function validate_with_compiled(req, compiled)
   end
 
   return nil
+end
+
+---@param req WtrHttpRequest
+---@param compiled? WtrCompiledHttpPolicy
+---@return WtrHttpRejection?
+local function validate_with_compiled(req, compiled)
+  return validate_http_policy(req, compiled) or validate_websocket_headers(req)
 end
 
 ---Validate an HTTP request as an RFC 6455 WebSocket upgrade handshake.
@@ -701,9 +737,53 @@ local function handle_client(client, opts, policy)
       return
     end
 
-    local rejection = validate_with_compiled(req, policy)
-    if rejection then
-      send_http_error(client, rejection.status, rejection.body, rejection.headers, close_timeout_ms)
+    local policy_rejection = validate_http_policy(req, policy)
+    if policy_rejection then
+      send_http_error(client, policy_rejection.status, policy_rejection.body, policy_rejection.headers, close_timeout_ms)
+      return
+    end
+
+    if not req.headers['upgrade'] then
+      local url = req.target:match('^([^?]+)') or req.target
+      if #url > 1 then
+        url = url:gsub('/+$', '')
+        if url == '' then
+          url = '/'
+        end
+      end
+      local responded = false
+
+      ---@param status string
+      ---@param data table
+      local function send_json(status, data)
+        if responded then
+          return
+        end
+        responded = true
+        send_http_response(client, status, 'application/json; charset=utf-8', vim.json.encode(data), { 'Cache-Control: no-store' }, close_timeout_ms)
+      end
+
+      ---@param data table
+      local function send(data)
+        send_json('200 OK', data)
+      end
+
+      ---@param code integer
+      ---@param data table
+      local function send_error(code, data)
+        local reason = HTTP_STATUS_TEXT[code] or ''
+        send_json(tostring(code) .. ' ' .. reason, data)
+      end
+
+      http_api.on_request(url, send, send_error)
+      if responded then
+        return
+      end
+    end
+
+    local ws_rejection = validate_websocket_headers(req)
+    if ws_rejection then
+      send_http_error(client, ws_rejection.status, ws_rejection.body, ws_rejection.headers, close_timeout_ms)
       return
     end
 

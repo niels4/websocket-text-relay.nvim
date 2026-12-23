@@ -53,10 +53,11 @@ end
 
 ---@param method? string
 ---@param headers? string[]
----@return { complete: boolean, status_line: string, raw: string }
-local function http_request(method, headers)
+---@param target? string
+---@return { complete: boolean, status_line: string, body: string, raw: string }
+local function http_request(method, headers, target)
   local lines = {
-    (method or 'GET') .. ' / HTTP/1.1',
+    (method or 'GET') .. ' ' .. (target or '/') .. ' HTTP/1.1',
     'Host: 127.0.0.1:' .. tostring(port),
   }
   if headers then
@@ -69,9 +70,12 @@ local function http_request(method, headers)
 
   local raw, complete = send_raw_http(table.concat(lines, '\r\n'), port, false)
   local status_line = raw:match('^([^\r\n]+)') or ''
+  local sep = raw:find('\r\n\r\n', 1, true)
+  local body = sep and raw:sub(sep + 4) or ''
   return {
     complete = complete,
     status_line = status_line,
+    body = body,
     raw = raw,
   }
 end
@@ -93,11 +97,36 @@ local T = MiniTest.new_set({
   },
 })
 
-T['rejects plain GET without Upgrade header with 426'] = function()
-  local res = http_request('GET', {})
-  eq(res.complete, true)
-  eq(res.status_line, 'HTTP/1.1 426 Upgrade Required')
-  eq(res.raw:find('Upgrade: websocket', 1, true) ~= nil, true)
+T['returns 404 JSON for unknown plain GET route without Upgrade header'] = function()
+  for _, target in ipairs({ '/', '///', '/unknown', '/unknown/' }) do
+    local res = http_request('GET', {}, target)
+    eq(res.complete, true)
+    eq(res.status_line, 'HTTP/1.1 404 Not Found')
+    eq(res.raw:find('Content-Type: application/json; charset=utf-8', 1, true) ~= nil, true)
+    eq(vim.json.decode(res.body), { error = 'Not found' })
+  end
+end
+
+T['GET /status returns JSON and ignores trailing slashes and query params'] = function()
+  for _, target in ipairs({ '/status', '/status/', '/status///', '/status?foo=bar', '/status/?foo=bar' }) do
+    local res = http_request('GET', {}, target)
+    eq(res.complete, true)
+    eq(res.status_line, 'HTTP/1.1 200 OK')
+    eq(res.raw:find('Content-Type: application/json; charset=utf-8\r\n', 1, true) ~= nil, true)
+    eq(res.raw:find('Cache-Control: no-store\r\n', 1, true) ~= nil, true)
+    eq(vim.json.decode(res.body), { status = 'ok' })
+  end
+
+  local post_res = http_request('POST', {}, '/status')
+  eq(post_res.complete, true)
+  eq(post_res.status_line, 'HTTP/1.1 405 Method Not Allowed')
+
+  local bad_origin = http_request('GET', { 'Origin: https://evil.com' }, '/status')
+  eq(bad_origin.complete, true)
+  eq(bad_origin.status_line, 'HTTP/1.1 403 Forbidden')
+
+  local bad_host_raw = send_raw_http('GET /status HTTP/1.1\r\nHost: evil.com:' .. tostring(port) .. '\r\n\r\n', port, false)
+  eq(vim.startswith(bad_host_raw, 'HTTP/1.1 403 Forbidden\r\n'), true)
 end
 
 T['rejects non-GET method with 405'] = function()

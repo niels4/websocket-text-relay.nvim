@@ -147,7 +147,7 @@ T['http_server upgrades split request with 101 and passes leftover bytes to on_u
   eq(resp:find('Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=', 1, true) ~= nil, true)
 end
 
-T['http_server returns 426 Upgrade Required for plain HTTP requests without calling on_upgrade'] = function()
+T['http_server returns 404 Not Found for unknown plain HTTP requests without calling on_upgrade'] = function()
   local upgraded = false
 
   local port, err = http_server.start({
@@ -168,7 +168,7 @@ T['http_server returns 426 Upgrade Required for plain HTTP requests without call
   }, false)
 
   eq(upgraded, false)
-  eq(vim.startswith(resp, 'HTTP/1.1 426 Upgrade Required'), true)
+  eq(vim.startswith(resp, 'HTTP/1.1 404 Not Found'), true)
 end
 
 T['S-02 http_server enforces max_connections and reclaims slots on disconnect'] = function()
