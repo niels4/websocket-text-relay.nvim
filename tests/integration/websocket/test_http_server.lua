@@ -6,20 +6,71 @@ local child = MiniTest.new_child_neovim()
 ---@type integer
 local port = 0
 
----@param extra_args string[]
----@return { code: integer, status_line: string, raw: string }
-local function curl(extra_args)
-  local cmd = { 'curl', '-sS', '-i', '--http1.1', '--max-time', '2' }
-  for _, arg in ipairs(extra_args) do
-    table.insert(cmd, arg)
-  end
-  table.insert(cmd, ('http://127.0.0.1:%d/'):format(port))
+---Send a raw HTTP request over TCP and return the response (closing after `\r\n\r\n` when `stop_on_headers` is true, else on EOF).
+---@param raw_req string
+---@param target_port? integer
+---@param stop_on_headers? boolean
+---@return string raw
+---@return boolean complete
+local function send_raw_http(raw_req, target_port, stop_on_headers)
+  local client = assert(vim.uv.new_tcp(), 'failed to create tcp handle')
+  local received = ''
+  local done = false
 
-  local res = vim.system(cmd, { text = true }):wait()
-  local raw = res.stdout or ''
+  client:connect('127.0.0.1', target_port or port, function(connect_err)
+    assert(not connect_err, 'failed to connect to server')
+    client:read_start(function(read_err, chunk)
+      if read_err or not chunk then
+        done = true
+        if not client:is_closing() then
+          client:read_stop()
+          client:close()
+        end
+        return
+      end
+      received = received .. chunk
+      if stop_on_headers ~= false and received:find('\r\n\r\n', 1, true) then
+        done = true
+        if not client:is_closing() then
+          client:read_stop()
+          client:close()
+        end
+      end
+    end)
+    client:write(raw_req)
+  end)
+
+  vim.wait(2000, function()
+    return done
+  end, 10)
+  if not client:is_closing() then
+    client:read_stop()
+    client:close()
+  end
+
+  return received, done
+end
+
+---@param method? string
+---@param headers? string[]
+---@return { complete: boolean, status_line: string, raw: string }
+local function http_request(method, headers)
+  local lines = {
+    (method or 'GET') .. ' / HTTP/1.1',
+    'Host: 127.0.0.1:' .. tostring(port),
+  }
+  if headers then
+    for _, h in ipairs(headers) do
+      table.insert(lines, h)
+    end
+  end
+  table.insert(lines, '')
+  table.insert(lines, '')
+
+  local raw, complete = send_raw_http(table.concat(lines, '\r\n'), port, false)
   local status_line = raw:match('^([^\r\n]+)') or ''
   return {
-    code = res.code,
+    complete = complete,
     status_line = status_line,
     raw = raw,
   }
@@ -43,126 +94,94 @@ local T = MiniTest.new_set({
 })
 
 T['rejects plain GET without Upgrade header with 426'] = function()
-  local res = curl({})
-  eq(res.code, 0)
+  local res = http_request('GET', {})
+  eq(res.complete, true)
   eq(res.status_line, 'HTTP/1.1 426 Upgrade Required')
   eq(res.raw:find('Upgrade: websocket', 1, true) ~= nil, true)
 end
 
 T['rejects non-GET method with 405'] = function()
-  local res = curl({
-    '-X',
-    'POST',
-    '-H',
+  local res = http_request('POST', {
     'Connection: Upgrade',
-    '-H',
     'Upgrade: websocket',
-    '-H',
     'Sec-WebSocket-Version: 13',
-    '-H',
     'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
   })
-  eq(res.code, 0)
+  eq(res.complete, true)
   eq(res.status_line, 'HTTP/1.1 405 Method Not Allowed')
   eq(res.raw:find('Allow: GET', 1, true) ~= nil, true)
 end
 
 T['rejects wrong Upgrade header value with 426'] = function()
-  local res = curl({
-    '-H',
+  local res = http_request('GET', {
     'Connection: Upgrade',
-    '-H',
     'Upgrade: h2c',
-    '-H',
     'Sec-WebSocket-Version: 13',
-    '-H',
     'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
   })
-  eq(res.code, 0)
+  eq(res.complete, true)
   eq(res.status_line, 'HTTP/1.1 426 Upgrade Required')
 end
 
 T['rejects Upgrade: websocket without Connection: Upgrade with 426'] = function()
-  local res = curl({
-    '-H',
+  local res = http_request('GET', {
     'Upgrade: websocket',
-    '-H',
     'Sec-WebSocket-Version: 13',
-    '-H',
     'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
   })
-  eq(res.code, 0)
+  eq(res.complete, true)
   eq(res.status_line, 'HTTP/1.1 426 Upgrade Required')
 end
 
 T['rejects missing or unsupported Sec-WebSocket-Version with 426'] = function()
-  local missing = curl({
-    '-H',
+  local missing = http_request('GET', {
     'Connection: Upgrade',
-    '-H',
     'Upgrade: websocket',
-    '-H',
     'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
   })
-  eq(missing.code, 0)
+  eq(missing.complete, true)
   eq(missing.status_line, 'HTTP/1.1 426 Upgrade Required')
   eq(missing.raw:find('Sec-WebSocket-Version: 13', 1, true) ~= nil, true)
 
-  local wrong = curl({
-    '-H',
+  local wrong = http_request('GET', {
     'Connection: Upgrade',
-    '-H',
     'Upgrade: websocket',
-    '-H',
     'Sec-WebSocket-Version: 8',
-    '-H',
     'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
   })
-  eq(wrong.code, 0)
+  eq(wrong.complete, true)
   eq(wrong.status_line, 'HTTP/1.1 426 Upgrade Required')
   eq(wrong.raw:find('Sec-WebSocket-Version: 13', 1, true) ~= nil, true)
 end
 
 T['rejects missing or invalid Sec-WebSocket-Key with 400'] = function()
-  local missing = curl({
-    '-H',
+  local missing = http_request('GET', {
     'Connection: Upgrade',
-    '-H',
     'Upgrade: websocket',
-    '-H',
     'Sec-WebSocket-Version: 13',
   })
-  eq(missing.code, 0)
+  eq(missing.complete, true)
   eq(missing.status_line, 'HTTP/1.1 400 Bad Request')
 
-  local invalid = curl({
-    '-H',
+  local invalid = http_request('GET', {
     'Connection: Upgrade',
-    '-H',
     'Upgrade: websocket',
-    '-H',
     'Sec-WebSocket-Version: 13',
-    '-H',
     'Sec-WebSocket-Key: not-a-valid-key',
   })
-  eq(invalid.code, 0)
+  eq(invalid.complete, true)
   eq(invalid.status_line, 'HTTP/1.1 400 Bad Request')
 end
 
 T['rejects oversized HTTP headers with 431'] = function()
-  local res = curl({
-    '-H',
+  local res = http_request('GET', {
     'X-Pad: ' .. string.rep('a', 9000),
   })
-  eq(res.code, 0)
+  eq(res.complete, true)
   eq(res.status_line, 'HTTP/1.1 431 Request Header Fields Too Large')
 end
 
 T['upgrades valid WebSocket request with 101 and RFC 6455 Sec-WebSocket-Accept'] = function()
-  local client = assert(vim.uv.new_tcp(), 'failed to create tcp handle')
-  local received = ''
-  local done = false
-
   local req = table.concat({
     'GET / HTTP/1.1',
     'Host: 127.0.0.1:' .. tostring(port),
@@ -174,74 +193,11 @@ T['upgrades valid WebSocket request with 101 and RFC 6455 Sec-WebSocket-Accept']
     '',
   }, '\r\n')
 
-  client:connect('127.0.0.1', port, function(connect_err)
-    assert(not connect_err, 'failed to connect to server')
-    client:read_start(function(read_err, chunk)
-      if read_err or not chunk then
-        done = true
-        if not client:is_closing() then
-          client:close()
-        end
-        return
-      end
-      received = received .. chunk
-      if received:find('\r\n\r\n', 1, true) then
-        done = true
-        if not client:is_closing() then
-          client:read_stop()
-          client:close()
-        end
-      end
-    end)
-    client:write(req)
-  end)
-
-  vim.wait(2000, function()
-    return done
-  end, 10)
-
+  local received = send_raw_http(req)
   eq(vim.startswith(received, 'HTTP/1.1 101 Switching Protocols\r\n'), true)
   eq(received:find('Upgrade: websocket\r\n', 1, true) ~= nil, true)
   eq(received:find('Connection: Upgrade\r\n', 1, true) ~= nil, true)
   eq(received:find('Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n', 1, true) ~= nil, true)
-end
-
----Send a raw HTTP request over TCP and return the response head.
----@param raw_req string
----@param target_port? integer
----@return string
-local function send_raw_http(raw_req, target_port)
-  local client = assert(vim.uv.new_tcp(), 'failed to create tcp handle')
-  local received = ''
-  local done = false
-
-  client:connect('127.0.0.1', target_port or port, function(connect_err)
-    assert(not connect_err, 'failed to connect to server')
-    client:read_start(function(read_err, chunk)
-      if read_err or not chunk then
-        done = true
-        if not client:is_closing() then
-          client:close()
-        end
-        return
-      end
-      received = received .. chunk
-      if received:find('\r\n\r\n', 1, true) then
-        done = true
-        if not client:is_closing() then
-          client:read_stop()
-          client:close()
-        end
-      end
-    end)
-    client:write(raw_req)
-  end)
-
-  vim.wait(2000, function()
-    return done
-  end, 10)
-
-  return received
 end
 
 ---@param target_port integer

@@ -6,16 +6,15 @@ local TOGGLE_GUARD_MS = 1000
 
 ---@type integer?
 local last_enabled_ms = nil
-local enabled = false
 
 ---@return boolean
 M.is_enabled = function()
-  return enabled
+  return wss.is_running()
 end
 
 ---@return boolean, string?
 M.enable = function()
-  if enabled then
+  if wss.is_running() then
     return true, nil
   end
 
@@ -24,25 +23,23 @@ M.enable = function()
     return false, err
   end
 
-  enabled = true
   last_enabled_ms = vim.uv.now()
   vim.notify('WTR Enabled')
   return true, nil
 end
 
 M.disable = function()
-  if not enabled and not wss.is_running() then
+  if not wss.is_running() then
     return
   end
 
-  enabled = false
   last_enabled_ms = nil
   wss.stop()
   vim.notify('WTR disabled')
 end
 
 M.toggle = function()
-  if enabled then
+  if wss.is_running() then
     -- Prevent toggle from disabling the server immediately after starting up.
     if last_enabled_ms ~= nil and (vim.uv.now() - last_enabled_ms) <= TOGGLE_GUARD_MS then
       return

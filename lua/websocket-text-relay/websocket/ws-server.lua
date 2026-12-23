@@ -43,9 +43,6 @@ local OPCODE_PONG = 0xA
 
 local M = {}
 
----@type boolean
-local running = false
-
 ---@param ptr WtrBytePtr
 ---@param len integer
 ---@param m1 integer
@@ -445,14 +442,27 @@ local function handle_upgrade(client, _req, leftover)
   local assembler = M.new_message_assembler(MAX_FRAME_BYTES)
   local closing = false
 
+  ---@param code? integer
+  ---@param reason? string
+  local function fail(code, reason)
+    if closing then
+      return
+    end
+    closing = true
+    assembler.reset()
+    rx_buf:free()
+    if code then
+      send_close_and_disconnect(client, code, reason)
+    else
+      http_server.close_client(client)
+    end
+  end
+
   local function drain_frames()
     while not closing do
       local frame, err_code = M.decode_frame_buffer(rx_buf, true)
       if err_code then
-        closing = true
-        assembler.reset()
-        rx_buf:free()
-        send_close_and_disconnect(client, err_code)
+        fail(err_code)
         return
       end
       if not frame then
@@ -460,59 +470,35 @@ local function handle_upgrade(client, _req, leftover)
       end
 
       if frame.opcode == OPCODE_TEXT and not assembler.in_progress() then
-        closing = true
-        assembler.reset()
-        rx_buf:free()
-        send_close_and_disconnect(client, 1003, 'Binary WebSocket interface only')
+        fail(1003, 'Binary WebSocket interface only')
         return
       end
 
       local msg, msg_err = assembler.push(frame)
       if msg_err then
-        closing = true
-        assembler.reset()
-        rx_buf:free()
-        send_close_and_disconnect(client, msg_err)
+        fail(msg_err)
         return
       end
 
       if msg then
         if msg.opcode == OPCODE_PING then
           if not write_frame(client, OPCODE_PONG, msg.payload) then
-            closing = true
-            assembler.reset()
-            rx_buf:free()
-            http_server.close_client(client)
+            fail()
             return
           end
         elseif msg.opcode == OPCODE_PONG then
           -- No-op on unsolicited pong.
         elseif msg.opcode == OPCODE_BINARY then
           if not write_frame(client, OPCODE_BINARY, msg.payload) then
-            closing = true
-            assembler.reset()
-            rx_buf:free()
-            http_server.close_client(client)
+            fail()
             return
           end
-        elseif msg.opcode == OPCODE_TEXT then
-          closing = true
-          assembler.reset()
-          rx_buf:free()
-          send_close_and_disconnect(client, 1003, 'Binary WebSocket interface only')
-          return
         elseif msg.opcode == OPCODE_CLOSE then
-          closing = true
-          assembler.reset()
-          rx_buf:free()
           local close_code, close_err = M.parse_close_payload(msg.payload)
-          send_close_and_disconnect(client, close_err or close_code or 1000)
+          fail(close_err or close_code or 1000)
           return
         else
-          closing = true
-          assembler.reset()
-          rx_buf:free()
-          send_close_and_disconnect(client, 1002)
+          fail(1002)
           return
         end
       end
@@ -528,20 +514,14 @@ local function handle_upgrade(client, _req, leftover)
       return
     end
     if read_err or not chunk then
-      closing = true
-      assembler.reset()
-      rx_buf:free()
-      http_server.close_client(client)
+      fail()
       return
     end
     rx_buf:put(chunk)
     drain_frames()
   end)
   if not read_ok then
-    closing = true
-    assembler.reset()
-    rx_buf:free()
-    http_server.close_client(client)
+    fail()
     return
   end
 
@@ -558,14 +538,14 @@ end
 
 ---@return boolean
 M.is_running = function()
-  return running
+  return http_server.is_running()
 end
 
 ---@param opts WtrOptions
 ---@return integer? port
 ---@return string? err
 M.start = function(opts)
-  if running then
+  if http_server.is_running() then
     return http_server.get_port(), nil
   end
 
@@ -580,16 +560,15 @@ M.start = function(opts)
     return nil, err
   end
 
-  running = true
   vim.notify(('WS Server listening on %s:%d'):format(opts.host, port))
   return port, nil
 end
 
 M.stop = function()
+  local was_running = http_server.is_running()
   http_server.stop()
 
-  if running then
-    running = false
+  if was_running then
     vim.notify('WS Server stopped')
   end
 end

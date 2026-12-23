@@ -2,9 +2,9 @@ local wtr = require('websocket-text-relay.wtr-commands')
 
 local augroup = vim.api.nvim_create_augroup('WebsocketTextRelay', { clear = true })
 
-vim.api.nvim_create_user_command('WtrEnable', wtr.enable, { nargs = 0 })
-vim.api.nvim_create_user_command('WtrDisable', wtr.disable, { nargs = 0 })
-vim.api.nvim_create_user_command('WtrToggle', wtr.toggle, { nargs = 0 })
+vim.api.nvim_create_user_command('WtrEnable', wtr.enable, { nargs = 0, desc = 'Start the websocket-text-relay server' })
+vim.api.nvim_create_user_command('WtrDisable', wtr.disable, { nargs = 0, desc = 'Stop the websocket-text-relay server' })
+vim.api.nvim_create_user_command('WtrToggle', wtr.toggle, { nargs = 0, desc = 'Toggle the websocket-text-relay server' })
 
 vim.api.nvim_create_autocmd('VimLeavePre', {
   group = augroup,

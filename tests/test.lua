@@ -47,6 +47,12 @@ while i <= #_G.arg do
   i = i + 1
 end
 
+if line and not file then
+  io.stderr:write('--line requires a test file path\n')
+  vim.cmd('cquit 2')
+  return
+end
+
 ---@type table
 local opts = { collect = {} }
 
@@ -59,7 +65,11 @@ end
 if filter then
   opts.collect.filter_cases = function(case)
     local desc = table.concat(case.desc, ' | ')
-    return desc:find(filter, 1, true) ~= nil or desc:match(filter) ~= nil
+    if desc:find(filter, 1, true) ~= nil then
+      return true
+    end
+    local ok, matched = pcall(desc.match, desc, filter)
+    return ok and matched ~= nil
   end
 end
 
