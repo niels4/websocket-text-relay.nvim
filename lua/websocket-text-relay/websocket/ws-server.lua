@@ -503,7 +503,7 @@ local function handle_upgrade(client, _req, leftover)
       end
     end
 
-    if #rx_buf == 0 then
+    if not closing and #rx_buf == 0 then
       rx_buf:reset()
     end
   end
@@ -524,8 +524,10 @@ local function handle_upgrade(client, _req, leftover)
     return
   end
 
-  ws_api.on_connect(client, function(opcode, payload)
-    write_frame(client, opcode, payload)
+  ws_api.on_connect(client, function(payload)
+    if not write_frame(client, OPCODE_BINARY, payload) then
+      fail()
+    end
   end)
 
   if #leftover > 0 then

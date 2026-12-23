@@ -6,6 +6,10 @@ local ws_server = require('websocket-text-relay.websocket.ws-server')
 local eq = MiniTest.expect.equality
 local child = MiniTest.new_child_neovim()
 
+local API_ECHO_REQUEST = string.char(0xFC)
+local API_ECHO_RESPONSE = string.char(0xFD)
+local API_LOG_ERROR = string.char(0x22, 0x03)
+
 ---@type integer
 local port = 0
 
@@ -213,17 +217,17 @@ end
 T['echoes small and extended-length binary frames'] = function()
   local ws = connect_ws()
 
-  local small_payload = 'hello\0\1\2websocket'
-  ws.send(0x2, small_payload)
+  local small_data = 'hello\0\1\2websocket'
+  ws.send(0x2, API_ECHO_REQUEST .. small_data)
   local echoed_small = ws.recv_frame()
   eq(echoed_small ~= nil, true)
   ---@cast echoed_small WtrWsFrame
   eq(echoed_small.opcode, 0x2)
   eq(echoed_small.masked, false)
-  eq(echoed_small.payload, small_payload)
+  eq(echoed_small.payload, API_ECHO_RESPONSE .. small_data)
 
-  local medium_payload = string.rep('binary-echo-chunk-', 32)
-  ws.send(0x2, medium_payload)
+  local medium_data = string.rep('binary-echo-chunk-', 32)
+  ws.send(0x2, API_ECHO_REQUEST .. medium_data)
   local echoed_medium = ws.recv_frame()
   ws.close()
 
@@ -231,18 +235,18 @@ T['echoes small and extended-length binary frames'] = function()
   ---@cast echoed_medium WtrWsFrame
   eq(echoed_medium.opcode, 0x2)
   eq(echoed_medium.masked, false)
-  eq(echoed_medium.payload, medium_payload)
+  eq(echoed_medium.payload, API_ECHO_RESPONSE .. medium_data)
 end
 
 T['handles pipelined binary frame sent immediately after HTTP upgrade'] = function()
-  local ws = connect_ws(encode_client_frame(0x2, 'pipelined-echo'))
+  local ws = connect_ws(encode_client_frame(0x2, API_ECHO_REQUEST .. 'pipelined-echo'))
   local echoed = ws.recv_frame()
   ws.close()
 
   eq(echoed ~= nil, true)
   ---@cast echoed WtrWsFrame
   eq(echoed.opcode, 0x2)
-  eq(echoed.payload, 'pipelined-echo')
+  eq(echoed.payload, API_ECHO_RESPONSE .. 'pipelined-echo')
 end
 
 T['rejects text frames with Close code 1003 and disconnects'] = function()
@@ -318,7 +322,7 @@ end
 T['reassembles fragmented binary messages with interleaved ping'] = function()
   local ws = connect_ws()
 
-  ws.send(0x2, 'chunk-1:', false)
+  ws.send(0x2, API_ECHO_REQUEST .. 'chunk-1:', false)
   ws.send(0x9, 'mid-ping', true)
   ws.send(0x0, 'chunk-2:', false)
   ws.send(0x0, 'chunk-3', true)
@@ -335,7 +339,7 @@ T['reassembles fragmented binary messages with interleaved ping'] = function()
   eq(echoed ~= nil, true)
   ---@cast echoed WtrWsFrame
   eq(echoed.opcode, 0x2)
-  eq(echoed.payload, 'chunk-1:chunk-2:chunk-3')
+  eq(echoed.payload, API_ECHO_RESPONSE .. 'chunk-1:chunk-2:chunk-3')
 end
 
 T['rejects unexpected continuation frame with Close code 1002 and disconnects'] = function()
@@ -409,8 +413,8 @@ end
 
 T['handles 12 KiB pipelined binary frame sent immediately after HTTP upgrade'] = function()
   local size = 12 * 1024
-  local payload = string.rep('0123456789abcdef', size / 16)
-  local ws = connect_ws(encode_client_frame(0x2, payload))
+  local data = string.rep('0123456789abcdef', size / 16):sub(1, size - 1)
+  local ws = connect_ws(encode_client_frame(0x2, API_ECHO_REQUEST .. data))
   eq(vim.startswith(ws.handshake_response, 'HTTP/1.1 101 Switching Protocols\r\n'), true)
 
   local echoed = ws.recv_frame(3000)
@@ -421,7 +425,7 @@ T['handles 12 KiB pipelined binary frame sent immediately after HTTP upgrade'] =
   eq(echoed.opcode, 0x2)
   eq(echoed.masked, false)
   eq(#echoed.payload, size)
-  eq(echoed.payload, payload)
+  eq(echoed.payload, API_ECHO_RESPONSE .. data)
 end
 
 T['rejects 2-byte extended-length control frame immediately with Close code 1002'] = function()
@@ -447,7 +451,7 @@ T['echoes >64 KiB non-multiple-of-4 masked binary frame byte-for-byte'] = functi
   local size = 65539
   local chunks = {}
   local chunk_unit = string.rep('\x00\x01\x02\x7f\x80\xfe\xffA', 128)
-  local remaining = size
+  local remaining = size - 1
   while remaining > 0 do
     if remaining >= #chunk_unit then
       chunks[#chunks + 1] = chunk_unit
@@ -457,7 +461,8 @@ T['echoes >64 KiB non-multiple-of-4 masked binary frame byte-for-byte'] = functi
       remaining = 0
     end
   end
-  local payload = table.concat(chunks)
+  local data = table.concat(chunks)
+  local payload = API_ECHO_REQUEST .. data
   eq(#payload, size)
 
   ws.send(0x2, payload)
@@ -470,7 +475,34 @@ T['echoes >64 KiB non-multiple-of-4 masked binary frame byte-for-byte'] = functi
   eq(echoed.opcode, 0x2)
   eq(echoed.masked, false)
   eq(#echoed.payload, size)
-  eq(echoed.payload, payload)
+  eq(echoed.payload, API_ECHO_RESPONSE .. data)
+end
+
+T['responds to unsupported or empty binary api_code with LOG(ERROR) without closing'] = function()
+  local ws = connect_ws()
+
+  ws.send(0x2, string.char(0x99) .. 'ignored')
+  local unsupported = ws.recv_frame()
+  eq(unsupported ~= nil, true)
+  ---@cast unsupported WtrWsFrame
+  eq(unsupported.opcode, 0x2)
+  eq(unsupported.payload, API_LOG_ERROR .. 'Unsupported api_code: 0x99')
+
+  ws.send(0x2, '')
+  local empty_err = ws.recv_frame()
+  eq(empty_err ~= nil, true)
+  ---@cast empty_err WtrWsFrame
+  eq(empty_err.opcode, 0x2)
+  eq(empty_err.payload, API_LOG_ERROR .. 'Empty binary message')
+
+  ws.send(0x2, API_ECHO_REQUEST .. 'still-open')
+  local echoed = ws.recv_frame()
+  ws.close()
+
+  eq(echoed ~= nil, true)
+  ---@cast echoed WtrWsFrame
+  eq(echoed.opcode, 0x2)
+  eq(echoed.payload, API_ECHO_RESPONSE .. 'still-open')
 end
 
 T['drops slow client when outbound write queue exceeds 8 MiB'] = function()
@@ -500,8 +532,9 @@ T['drops slow client when outbound write queue exceeds 8 MiB'] = function()
     m3,
     m4
   )
+  local first_unit = string.char(bit.bxor(0xFC, m1), bit.bxor(0x42, m2), bit.bxor(0x43, m3), bit.bxor(0x44, m4))
   local masked_unit = string.char(bit.bxor(0x41, m1), bit.bxor(0x42, m2), bit.bxor(0x43, m3), bit.bxor(0x44, m4))
-  local frame_1mib = header .. string.rep(masked_unit, one_mib / 4)
+  local frame_1mib = header .. first_unit .. string.rep(masked_unit, (one_mib / 4) - 1)
 
   for _ = 1, 16 do
     ws.send_raw(frame_1mib)
