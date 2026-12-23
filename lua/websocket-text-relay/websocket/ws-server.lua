@@ -2,7 +2,7 @@ local bit = require('bit')
 local buffer = require('string.buffer')
 local ffi = require('ffi')
 local http_server = require('websocket-text-relay.websocket.http-server')
-local ws_api = require('websocket-text-relay.websocket.api')
+local ws_api = require('websocket-text-relay.websocket.ws-api')
 
 local INITIAL_RX_BUF_BYTES = 65536
 local MAX_FRAME_BYTES = 16 * 1024 * 1024
