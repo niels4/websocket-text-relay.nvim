@@ -180,13 +180,72 @@ local function connect_ws(pipelined_bytes)
   }
 end
 
+---Query `GET /status` over TCP and return `#decoded.clients` (or `nil` on incomplete/invalid response).
+---@return integer?
+local function get_status_client_count()
+  local raw_req = table.concat({
+    'GET /status HTTP/1.1',
+    'Host: 127.0.0.1:' .. tostring(port),
+    '',
+    '',
+  }, '\r\n')
+
+  local client = assert(vim.uv.new_tcp(), 'failed to create status tcp handle')
+  local received = ''
+  local done = false
+
+  client:connect('127.0.0.1', port, function(connect_err)
+    if connect_err then
+      done = true
+      if not client:is_closing() then
+        client:close()
+      end
+      return
+    end
+    client:read_start(function(read_err, chunk)
+      if read_err or not chunk then
+        done = true
+        if not client:is_closing() then
+          client:read_stop()
+          client:close()
+        end
+        return
+      end
+      received = received .. chunk
+    end)
+    client:write(raw_req)
+  end)
+
+  vim.wait(2000, function()
+    return done
+  end, 10)
+  if not client:is_closing() then
+    client:read_stop()
+    client:close()
+  end
+
+  if not done or not vim.startswith(received, 'HTTP/1.1 200 OK\r\n') then
+    return nil
+  end
+  local sep = received:find('\r\n\r\n', 1, true)
+  if not sep then
+    return nil
+  end
+  local body = received:sub(sep + 4)
+  local ok, decoded = pcall(vim.json.decode, body)
+  if not ok or type(decoded) ~= 'table' or type(decoded.clients) ~= 'table' then
+    return nil
+  end
+  return #decoded.clients
+end
+
 local T = MiniTest.new_set({
   hooks = {
     pre_once = function()
       child.restart({ '-u', 'tests/helpers/integration-scaffold.lua' })
       child.lua([[require('websocket-text-relay').setup({ port = 0 })]])
       child.cmd('WtrEnable')
-      local bound = child.lua_get([[require('websocket-text-relay.websocket.ws-server').get_port()]])
+      local bound = child.lua_get([[require('websocket-text-relay.wtr-commands').get_port()]])
       assert(type(bound) == 'number' and bound > 0, 'child ws-server failed to bind ephemeral port')
       port = math.floor(bound)
     end,
@@ -508,8 +567,8 @@ end
 T['drops slow client when outbound write queue exceeds 8 MiB'] = function()
   local ws = connect_ws()
   local connected = vim.wait(2000, function()
-    return child.lua_get([[require('websocket-text-relay.websocket.http-server').get_client_count()]]) == 1
-  end, 10)
+    return get_status_client_count() == 1
+  end, 20)
   eq(connected, true)
 
   ws.stop_reading()
@@ -541,7 +600,7 @@ T['drops slow client when outbound write queue exceeds 8 MiB'] = function()
   end
 
   local dropped = vim.wait(3000, function()
-    return child.lua_get([[require('websocket-text-relay.websocket.http-server').get_client_count()]]) == 0
+    return get_status_client_count() == 0
   end, 20)
   ws.close()
 

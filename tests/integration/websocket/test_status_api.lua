@@ -509,7 +509,7 @@ end
 local function start_child_server()
   child.lua([[require('websocket-text-relay').setup({ port = 0 })]])
   child.cmd('WtrEnable')
-  local bound = child.lua_get([[require('websocket-text-relay.websocket.ws-server').get_port()]])
+  local bound = child.lua_get([[require('websocket-text-relay.wtr-commands').get_port()]])
   assert(type(bound) == 'number' and bound > 0, 'child ws-server failed to bind ephemeral port')
   port = math.floor(bound)
 end

@@ -44,6 +44,9 @@ local OPCODE_PONG = 0xA
 
 local M = {}
 
+---@type table<uv.uv_tcp_t, fun()>
+local active_sessions = {}
+
 ---@param ptr WtrBytePtr
 ---@param len integer
 ---@param m1 integer
@@ -472,15 +475,23 @@ local function handle_upgrade(client, _req, leftover)
   local assembler = M.new_message_assembler(MAX_FRAME_BYTES)
   local closing = false
 
-  ---@param code? integer
-  ---@param reason? string
-  local function fail(code, reason)
+  local function cleanup_session()
+    active_sessions[client] = nil
     if closing then
       return
     end
     closing = true
     assembler.reset()
     rx_buf:free()
+  end
+
+  ---@param code? integer
+  ---@param reason? string
+  local function fail(code, reason)
+    if closing then
+      return
+    end
+    cleanup_session()
     if code then
       send_close_and_disconnect(client, code, reason)
     else
@@ -553,6 +564,7 @@ local function handle_upgrade(client, _req, leftover)
     return
   end
 
+  active_sessions[client] = cleanup_session
   ws_api.on_connect(client, function(payload)
     if not write_frame(client, OPCODE_BINARY, payload) then
       fail()
@@ -594,18 +606,15 @@ M.start = function(opts)
     return nil, err
   end
 
-  vim.notify(('WS Server listening on %s:%d'):format(opts.host, port))
   return port, nil
 end
 
 M.stop = function()
-  local was_running = http_server.is_running()
+  for _, cleanup in pairs(active_sessions) do
+    cleanup()
+  end
   http_server.stop()
   ws_api.on_server_stop()
-
-  if was_running then
-    vim.notify('WS Server stopped')
-  end
 end
 
 return M

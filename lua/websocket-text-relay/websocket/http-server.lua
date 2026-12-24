@@ -846,7 +846,6 @@ M.start = function(opts)
 
   local tcp, tcp_err = vim.uv.new_tcp()
   if not tcp then
-    vim.notify('Failed to create TCP handle: ' .. tostring(tcp_err), vim.log.levels.ERROR)
     return nil, tostring(tcp_err)
   end
 
@@ -856,7 +855,6 @@ M.start = function(opts)
   if not pcall_ok or not bind_ok then
     tcp:close()
     local err_msg = tostring(not pcall_ok and bind_ok or bind_err)
-    vim.notify(('Failed to bind %s:%d: %s'):format(opts.host, opts.port, err_msg), vim.log.levels.ERROR)
     return nil, err_msg
   end
 
@@ -871,9 +869,6 @@ M.start = function(opts)
 
   local listen_ok, listen_err = tcp:listen(128, function(conn_err)
     if conn_err then
-      vim.schedule(function()
-        vim.notify('TCP listen error: ' .. tostring(conn_err), vim.log.levels.ERROR)
-      end)
       return
     end
 
@@ -900,7 +895,6 @@ M.start = function(opts)
 
   if not listen_ok then
     tcp:close()
-    vim.notify(('Failed to listen on %s:%d: %s'):format(opts.host, opts.port, tostring(listen_err)), vim.log.levels.ERROR)
     return nil, tostring(listen_err)
   end
 

@@ -7,7 +7,7 @@ local eq = MiniTest.expect.equality
 local T = MiniTest.new_set({
   hooks = {
     post_case = function()
-      http_server.stop()
+      ws_server.stop()
     end,
   },
 })
@@ -397,9 +397,13 @@ T['S-03 & P-03 http_server upgrades with 12 KiB pipelined binary payload and rej
   eq(vim.startswith(resp431, 'HTTP/1.1 431 Request Header Fields Too Large'), true)
 end
 
-T['S-04 http_server.start returns nil, err for invalid host without throwing'] = function()
+T['S-04 http_server.start returns nil, err for invalid host without throwing or notifying'] = function()
+  ---@type string[]
+  local notifications = {}
   local orig_notify = vim.notify
-  vim.notify = function() end
+  vim.notify = function(msg)
+    table.insert(notifications, msg)
+  end
   local ok, port, err = pcall(http_server.start, {
     host = 'not-an-ip-address',
     port = 0,
@@ -413,9 +417,10 @@ T['S-04 http_server.start returns nil, err for invalid host without throwing'] =
   eq(port, nil)
   eq(err ~= nil, true)
   eq(http_server.is_running(), false)
+  eq(#notifications, 0)
 end
 
-T['S-07 double ws_server.start returns existing port without rebinding or re-notifying'] = function()
+T['S-07 double ws_server.start returns existing port without rebinding or notifying'] = function()
   ---@type string[]
   local notifications = {}
   local orig_notify = vim.notify
@@ -443,12 +448,101 @@ T['S-07 double ws_server.start returns existing port without rebinding or re-not
     })
     eq(err2, nil)
     eq(port2, port1)
-    eq(#notifications, 1)
+    eq(#notifications, 0)
 
     ws_server.stop()
   end)
 
   vim.notify = orig_notify
+  if not ok then
+    error(run_err)
+  end
+end
+
+T['ws_server.stop cleanly tears down an active upgraded client and allows restart'] = function()
+  local port1, err1 = ws_server.start({
+    host = '127.0.0.1',
+    port = 0,
+    updates_per_second = 30,
+    allow_network_access = false,
+    allowed_hosts = {},
+  })
+  eq(err1, nil)
+  eq(type(port1) == 'number' and port1 > 0, true)
+  ---@cast port1 integer
+
+  local client = assert(vim.uv.new_tcp(), 'failed to create ws client tcp handle')
+  local upgraded = false
+  local closed = false
+  ---@type string[]
+  local received = {}
+
+  client:connect('127.0.0.1', port1, function(connect_err)
+    assert(not connect_err, 'failed to connect ws client')
+    client:read_start(function(read_err, data)
+      if read_err or not data then
+        closed = true
+        if not client:is_closing() then
+          client:read_stop()
+          client:close()
+        end
+        return
+      end
+      if not upgraded then
+        table.insert(received, data)
+        if table.concat(received):find('\r\n\r\n', 1, true) then
+          upgraded = true
+        end
+      end
+    end)
+
+    local req = table.concat({
+      'GET / HTTP/1.1',
+      'Host: 127.0.0.1:' .. tostring(port1),
+      'Upgrade: websocket',
+      'Connection: Upgrade',
+      'Sec-WebSocket-Version: 13',
+      'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+      '',
+      '',
+    }, '\r\n')
+    client:write(req)
+  end)
+
+  local ok, run_err = pcall(function()
+    vim.wait(1000, function()
+      return upgraded and next(require('websocket-text-relay.websocket.state').clients) ~= nil
+    end, 10)
+    eq(upgraded, true)
+    eq(next(require('websocket-text-relay.websocket.state').clients) ~= nil, true)
+    eq(vim.startswith(table.concat(received), 'HTTP/1.1 101 Switching Protocols\r\n'), true)
+    eq(http_server.get_client_count(), 1)
+
+    ws_server.stop()
+    eq(http_server.get_client_count(), 0)
+    eq(ws_server.is_running(), false)
+
+    vim.wait(1000, function()
+      return closed
+    end, 10)
+    eq(closed, true)
+
+    local port2, err2 = ws_server.start({
+      host = '127.0.0.1',
+      port = 0,
+      updates_per_second = 30,
+      allow_network_access = false,
+      allowed_hosts = {},
+    })
+    eq(err2, nil)
+    eq(type(port2) == 'number' and port2 > 0, true)
+    eq(ws_server.is_running(), true)
+  end)
+
+  if not client:is_closing() then
+    client:read_stop()
+    client:close()
+  end
   if not ok then
     error(run_err)
   end
