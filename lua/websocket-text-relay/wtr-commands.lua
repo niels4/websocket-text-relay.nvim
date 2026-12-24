@@ -1,3 +1,4 @@
+local editor_relay = require('websocket-text-relay.editor-relay')
 local options = require('websocket-text-relay.options')
 local server_thread = require('websocket-text-relay.websocket.server-thread')
 local M = {}
@@ -28,17 +29,24 @@ M.enable = function()
     return false, err
   end
 
+  editor_relay.start({
+    host = options.opts.host,
+    port = port,
+    updates_per_second = options.opts.updates_per_second,
+  })
+
   last_enabled_ms = vim.uv.now()
   vim.notify('WTR Enabled')
   return true, nil
 end
 
 M.disable = function()
-  if not server_thread.is_running() then
+  if not server_thread.is_running() and not editor_relay.is_running() then
     return
   end
 
   last_enabled_ms = nil
+  editor_relay.stop()
   server_thread.stop()
   vim.notify('WTR disabled')
 end

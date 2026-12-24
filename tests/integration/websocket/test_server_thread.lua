@@ -355,6 +355,47 @@ local function assert_status_clients(target_port, expected_clients)
   eq(#decoded.clients, expected_clients)
 end
 
+---Read the child Neovim process PID.
+---@return integer
+local function get_child_pid()
+  local pid = child.lua_get([[math.floor(vim.uv.os_getpid())]])
+  if type(pid) ~= 'number' or pid <= 0 then
+    error('child did not report a positive pid: ' .. tostring(pid))
+  end
+  return math.floor(pid)
+end
+
+---Check whether a decoded `GET /status` clients array contains the host editor client.
+---@param clients table<integer, table<string, any>?>
+---@param expected_pid integer
+---@return boolean
+local function has_host_editor_client(clients, expected_pid)
+  for i = 1, #clients do
+    local c = clients[i]
+    if type(c) == 'table' and c.isEditor == true and c.name == 'neovim' and c.pid == expected_pid then
+      return true
+    end
+  end
+  return false
+end
+
+---Poll `GET /status` until `expected_clients` are connected and the host Neovim editor client is present.
+---@param target_port integer
+---@param expected_clients integer
+---@param expected_pid integer
+---@param timeout_ms? integer
+local function wait_status_with_editor(target_port, expected_clients, expected_pid, timeout_ms)
+  local ok = vim.wait(timeout_ms or 2000, function()
+    local res = get_status(target_port)
+    local decoded = res.decoded
+    if not res.complete or res.status_line ~= 'HTTP/1.1 200 OK' or decoded == nil or type(decoded.clients) ~= 'table' then
+      return false
+    end
+    return #decoded.clients == expected_clients and has_host_editor_client(decoded.clients, expected_pid)
+  end, 10)
+  eq(ok, true)
+end
+
 ---Read the currently bound server port from child Neovim.
 ---@return integer
 local function get_child_port()
@@ -398,10 +439,11 @@ T['serves WebSocket echo and HTTP /status while main thread is blocked'] = funct
   child.lua([[require('websocket-text-relay').setup({ host = '127.0.0.1', port = 0 })]])
   child.cmd('WtrEnable')
   local port = get_child_port()
+  local child_pid = get_child_pid()
 
   local ws = connect_ws(port)
   ws.echo('warmup')
-  assert_status_clients(port, 1)
+  wait_status_with_editor(port, 2, child_pid)
 
   -- Stall child Neovim's main thread for 600 ms via notification (no return serialization).
   child.lua_notify(
@@ -411,7 +453,7 @@ T['serves WebSocket echo and HTTP /status while main thread is blocked'] = funct
 
   local io_start_hr = vim.uv.hrtime()
   ws.echo('during-main-stall', 1000)
-  assert_status_clients(port, 1)
+  assert_status_clients(port, 2)
   local io_end_hr = vim.uv.hrtime()
   local io_ms = (io_end_hr - io_start_hr) / 1e6
 
@@ -522,19 +564,21 @@ T['cleans up and recovers after busy-port and invalid-host startup failures'] = 
   child.lua([[require('websocket-text-relay').setup({ host = '127.0.0.1', port = 0 })]])
   child.cmd('WtrEnable')
   local recovered_port = get_child_port()
+  local child_pid = get_child_pid()
   eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_enabled()]]), true)
-  assert_status_clients(recovered_port, 0)
+  wait_status_with_editor(recovered_port, 1, child_pid)
 end
 
 T['rebinds exact same port across repeated WtrEnable, WtrDisable, and WtrReload cycles'] = function()
   local specific_port = obtain_free_port()
+  local child_pid = get_child_pid()
   child.lua(string.format([[require('websocket-text-relay').setup({ host = '127.0.0.1', port = %d })]], specific_port))
 
   for cycle = 1, 5 do
     child.cmd('WtrEnable')
     eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_enabled()]]), true)
     eq(get_child_port(), specific_port)
-    assert_status_clients(specific_port, 0)
+    wait_status_with_editor(specific_port, 1, child_pid)
 
     local ws = connect_ws(specific_port)
     ws.echo('enable-cycle-' .. tostring(cycle))
@@ -547,13 +591,14 @@ T['rebinds exact same port across repeated WtrEnable, WtrDisable, and WtrReload 
 
   child.cmd('WtrEnable')
   eq(get_child_port(), specific_port)
+  wait_status_with_editor(specific_port, 1, child_pid)
 
   for cycle = 1, 3 do
     if cycle == 2 then
       -- Reload while an active WebSocket client is connected.
       local active_ws = connect_ws(specific_port)
       active_ws.echo('before-reload-' .. tostring(cycle))
-      assert_status_clients(specific_port, 1)
+      wait_status_with_editor(specific_port, 2, child_pid)
 
       child.cmd('WtrReload')
       eq(active_ws.wait_closed(1000), true)
@@ -564,7 +609,7 @@ T['rebinds exact same port across repeated WtrEnable, WtrDisable, and WtrReload 
 
     eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_enabled()]]), true)
     eq(get_child_port(), specific_port)
-    assert_status_clients(specific_port, 0)
+    wait_status_with_editor(specific_port, 1, child_pid)
 
     local ws = connect_ws(specific_port)
     ws.echo('reload-cycle-' .. tostring(cycle))
@@ -580,17 +625,13 @@ T['tears down active WS and mid-handshake TCP clients quickly on WtrDisable'] = 
   child.lua([[require('websocket-text-relay').setup({ host = '127.0.0.1', port = 0 })]])
   child.cmd('WtrEnable')
   local port = get_child_port()
+  local child_pid = get_child_pid()
 
   local ws = connect_ws(port)
   ws.echo('before-disable')
   local idle = connect_idle_tcp(port)
 
-  local seen = vim.wait(2000, function()
-    local res = get_status(port)
-    local decoded = res.decoded
-    return res.complete and res.status_line == 'HTTP/1.1 200 OK' and decoded ~= nil and #decoded.clients == 1
-  end, 10)
-  eq(seen, true)
+  wait_status_with_editor(port, 2, child_pid)
 
   local t0 = vim.uv.hrtime()
   child.cmd('WtrDisable')
@@ -610,17 +651,13 @@ T['exits cleanly on VimLeavePre / child.stop() with active WS and idle TCP clien
   child.lua([[require('websocket-text-relay').setup({ host = '127.0.0.1', port = 0 })]])
   child.cmd('WtrEnable')
   local port = get_child_port()
+  local child_pid = get_child_pid()
 
   local ws = connect_ws(port)
   ws.echo('before-exit')
   local idle = connect_idle_tcp(port)
 
-  local seen = vim.wait(2000, function()
-    local res = get_status(port)
-    local decoded = res.decoded
-    return res.complete and res.status_line == 'HTTP/1.1 200 OK' and decoded ~= nil and #decoded.clients == 1
-  end, 10)
-  eq(seen, true)
+  wait_status_with_editor(port, 2, child_pid)
 
   local t0 = vim.uv.hrtime()
   child.stop()

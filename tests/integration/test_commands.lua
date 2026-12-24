@@ -49,6 +49,8 @@ T['WtrEnable and WtrDisable are idempotent'] = function()
   eq(child.lua_get([[require('websocket-text-relay.wtr-commands').get_port()]]), vim.NIL)
   eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_enabled()]]), false)
   eq(child.lua_get('_G._test_notifications[2]'), 'WTR disabled')
+  eq(child.lua_get([[#vim.api.nvim_get_autocmds({ group = 'WebsocketTextRelay', event = 'VimLeavePre' })]]), 1)
+  eq(child.lua_get([[#vim.api.nvim_get_autocmds({ group = 'WebsocketTextRelayEditor' })]]), 0)
 
   -- Second disable is a no-op
   child.cmd('WtrDisable')
@@ -134,16 +136,20 @@ T['WtrReload unloads modules, re-registers commands, and notifies'] = function()
       return _G._test_now
     end
     require('websocket-text-relay.wtr-commands')._marker = true
+    require('websocket-text-relay.editor-relay')._marker = true
     require('websocket-text-relay.websocket.http-server')._marker = true
     require('websocket-text-relay.websocket.server-thread')._marker = true
+    require('websocket-text-relay.websocket.ws-client')._marker = true
   ]])
 
   child.cmd('WtrToggle')
   child.cmd('WtrReload')
 
   eq(child.lua_get([[require('websocket-text-relay.wtr-commands')._marker == nil]]), true)
+  eq(child.lua_get([[require('websocket-text-relay.editor-relay')._marker == nil]]), true)
   eq(child.lua_get([[require('websocket-text-relay.websocket.http-server')._marker == nil]]), true)
   eq(child.lua_get([[require('websocket-text-relay.websocket.server-thread')._marker == nil]]), true)
+  eq(child.lua_get([[require('websocket-text-relay.websocket.ws-client')._marker == nil]]), true)
   eq(child.lua_get([[package.loaded['websocket-text-relay'] ~= nil]]), true)
   eq(child.lua_get('_G._test_notifications[#_G._test_notifications]'), 'WTR reloaded')
   eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_enabled()]]), true)
@@ -159,6 +165,7 @@ T['WtrReload unloads modules, re-registers commands, and notifies'] = function()
   eq(child.lua_get([[require('websocket-text-relay.wtr-commands').get_port()]]), vim.NIL)
   eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_enabled()]]), false)
   eq(child.lua_get('_G._test_notifications'), { 'WTR disabled' })
+  eq(child.lua_get([[#vim.api.nvim_get_autocmds({ group = 'WebsocketTextRelayEditor' })]]), 0)
 end
 
 T['WtrReload keeps server stopped when was_running is false'] = function()
@@ -207,6 +214,8 @@ T['VimLeavePre autocmd stops running server and does not duplicate across WtrRel
   child.lua([[vim.api.nvim_exec_autocmds('VimLeavePre', {})]])
   eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_enabled()]]), false)
   eq(child.lua_get([[require('websocket-text-relay.wtr-commands').get_port()]]), vim.NIL)
+  eq(child.lua_get([[#vim.api.nvim_get_autocmds({ group = 'WebsocketTextRelay', event = 'VimLeavePre' })]]), 1)
+  eq(child.lua_get([[#vim.api.nvim_get_autocmds({ group = 'WebsocketTextRelayEditor' })]]), 0)
 end
 
 T['options.set_opts validates atomically and normalizes localhost'] = function()

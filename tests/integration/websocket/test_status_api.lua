@@ -508,8 +508,15 @@ end
 ---Start (or restart) the child Neovim server on an ephemeral port.
 local function start_child_server()
   child.lua([[require('websocket-text-relay').setup({ port = 0 })]])
-  child.cmd('WtrEnable')
-  local bound = child.lua_get([[require('websocket-text-relay.wtr-commands').get_port()]])
+  child.lua([[
+    local options = require('websocket-text-relay.options')
+    local server_thread = require('websocket-text-relay.websocket.server-thread')
+    local bound_port, err = server_thread.start(options.opts)
+    if not bound_port then
+      error(err or 'child ws-server failed to start')
+    end
+  ]])
+  local bound = child.lua_get([[require('websocket-text-relay.websocket.server-thread').get_port()]])
   assert(type(bound) == 'number' and bound > 0, 'child ws-server failed to bind ephemeral port')
   port = math.floor(bound)
 end
@@ -533,7 +540,7 @@ local T = MiniTest.new_set({
     post_case = function()
       close_all_clients()
       pcall(function()
-        child.cmd('WtrDisable')
+        child.lua([[require('websocket-text-relay.websocket.server-thread').stop()]])
       end)
       pcall(child.stop)
     end,
@@ -964,7 +971,7 @@ T['server restart resets clients and restarts ids at 1'] = function()
   })
 
   close_all_clients()
-  child.cmd('WtrDisable')
+  child.lua([[require('websocket-text-relay.websocket.server-thread').stop()]])
   start_child_server()
 
   local after_restart = get_status()
@@ -1087,7 +1094,7 @@ T['server restart resets watchedFiles to empty array'] = function()
   eq(get_status().decoded.watchedFiles, { 'persist-check.js' })
 
   close_all_clients()
-  child.cmd('WtrDisable')
+  child.lua([[require('websocket-text-relay.websocket.server-thread').stop()]])
   start_child_server()
 
   local after_restart = get_status()
