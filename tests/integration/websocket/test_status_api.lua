@@ -7,6 +7,9 @@ local eq = MiniTest.expect.equality
 local child = MiniTest.new_child_neovim()
 
 local API_INIT = 0x01
+local API_WATCH_FILE = 0x02
+local API_UNWATCH_FILE = 0x03
+local API_WATCHED_FILES_EMPTY = string.char(0x21, 0x00, 0x00)
 local API_ECHO_REQUEST = string.char(0xFC)
 local API_ECHO_RESPONSE = string.char(0xFD)
 local API_LOG_ERROR = string.char(0x22, 0x03)
@@ -125,6 +128,20 @@ local function validate_schema(root, schema, val, path)
       return false, path .. ': expected array'
     end
 
+    if schema.uniqueItems == true then
+      ---@type table<any, boolean>
+      local seen = {}
+      for i = 1, #val do
+        local item = val[i]
+        if type(item) == 'string' or type(item) == 'number' or type(item) == 'boolean' then
+          if seen[item] then
+            return false, path .. ': array contains duplicate item (uniqueItems)'
+          end
+          seen[item] = true
+        end
+      end
+    end
+
     local item_schema = schema.items
     if type(item_schema) == 'table' then
       for i = 1, #val do
@@ -139,6 +156,9 @@ local function validate_schema(root, schema, val, path)
   elseif expected_type == 'string' then
     if type(val) ~= 'string' then
       return false, path .. ': expected string'
+    end
+    if type(schema.minLength) == 'number' and #val < schema.minLength then
+      return false, path .. ': string shorter than minLength ' .. tostring(schema.minLength)
     end
     if type(schema.maxLength) == 'number' and vim.fn.strchars(val) > schema.maxLength then
       return false, path .. ': string exceeds maxLength ' .. tostring(schema.maxLength)
@@ -201,6 +221,20 @@ end
 ---@return string
 local function make_init_payload(is_editor, pid, name)
   return string.char(API_INIT, is_editor) .. u32_be(pid) .. (name or '')
+end
+
+---Build a binary WATCH_FILE payload.
+---@param ends_with string
+---@return string
+local function make_watch_file_payload(ends_with)
+  return string.char(API_WATCH_FILE) .. ends_with
+end
+
+---Build a binary UNWATCH_FILE payload.
+---@param ends_with string
+---@return string
+local function make_unwatch_file_payload(ends_with)
+  return string.char(API_UNWATCH_FILE) .. ends_with
 end
 
 ---Encode a masked client-to-server WebSocket frame (RFC 6455 requires clients to mask).
@@ -506,12 +540,23 @@ local T = MiniTest.new_set({
   },
 })
 
+---@param client StatusTestWsClient
+---@param expected_payload? string
+local function expect_watched_files(client, expected_payload)
+  local wf = client.recv_frame(2000)
+  eq(wf ~= nil, true)
+  ---@cast wf WtrWsFrame
+  eq(wf.opcode, 0x2)
+  eq(wf.payload, expected_payload or API_WATCHED_FILES_EMPTY)
+end
+
 T['schema document metadata and validator reject malformed payloads'] = function()
   eq(status_schema['$schema'], 'https://json-schema.org/draft/2020-12/schema')
   eq(status_schema['$id'], 'https://github.com/niels4/websocket-text-relay.nvim/schemas/status.schema.json')
   eq(status_schema.title, 'WtrStatusResponse')
   eq(type(status_schema.properties), 'table')
   eq(status_schema.properties.server ~= nil, true)
+  eq(status_schema.properties.watchedFiles ~= nil, true)
   eq(status_schema.properties.clients ~= nil, true)
   eq(type(status_schema['$defs']), 'table')
   eq(status_schema['$defs'].client ~= nil, true)
@@ -519,83 +564,226 @@ T['schema document metadata and validator reject malformed payloads'] = function
   -- Baseline valid payload passes
   local valid_ok = validate_schema(status_schema, status_schema, {
     server = { pid = 100 },
-    clients = { { id = 1, name = 'Neovim', isEditor = true, pid = 42 } },
+    watchedFiles = {},
+    clients = { { id = 1, name = 'Neovim', isEditor = true, pid = 42, watchedFiles = {} } },
   }, '$')
   eq(valid_ok, true)
 
   local invalid_cases = {
     {
       name = 'extra top-level status',
-      payload = { status = 'ok', server = { pid = 100 }, clients = {} },
+      payload = { status = 'ok', server = { pid = 100 }, watchedFiles = {}, clients = {} },
+      expected_err = 'unexpected property status',
     },
     {
       name = 'snake_case is_editor',
-      payload = { server = { pid = 100 }, clients = { { id = 1, name = '', is_editor = false } } },
+      payload = {
+        server = { pid = 100 },
+        watchedFiles = {},
+        clients = { { id = 1, name = '', is_editor = false, watchedFiles = {} } },
+      },
+      expected_err = 'missing required property isEditor',
     },
     {
       name = 'client pid = 0',
-      payload = { server = { pid = 100 }, clients = { { id = 1, name = '', isEditor = false, pid = 0 } } },
+      payload = {
+        server = { pid = 100 },
+        watchedFiles = {},
+        clients = { { id = 1, name = '', isEditor = false, pid = 0, watchedFiles = {} } },
+      },
+      expected_err = '$.clients[1].pid: integer below minimum 1',
     },
     {
       name = 'server pid = 0',
-      payload = { server = { pid = 0 }, clients = {} },
+      payload = { server = { pid = 0 }, watchedFiles = {}, clients = {} },
+      expected_err = '$.server.pid: integer below minimum 1',
     },
     {
       name = 'client pid = null',
-      payload = { server = { pid = 100 }, clients = { { id = 1, name = '', isEditor = false, pid = vim.NIL } } },
+      payload = {
+        server = { pid = 100 },
+        watchedFiles = {},
+        clients = { { id = 1, name = '', isEditor = false, pid = vim.NIL, watchedFiles = {} } },
+      },
+      expected_err = '$.clients[1].pid: expected integer',
     },
     {
       name = 'server pid = null',
-      payload = { server = { pid = vim.NIL }, clients = {} },
+      payload = { server = { pid = vim.NIL }, watchedFiles = {}, clients = {} },
+      expected_err = '$.server.pid: expected integer',
     },
     {
       name = 'client id = 0',
-      payload = { server = { pid = 100 }, clients = { { id = 0, name = '', isEditor = false } } },
+      payload = {
+        server = { pid = 100 },
+        watchedFiles = {},
+        clients = { { id = 0, name = '', isEditor = false, watchedFiles = {} } },
+      },
+      expected_err = '$.clients[1].id: integer below minimum 1',
     },
     {
       name = 'missing server',
-      payload = { clients = {} },
+      payload = { watchedFiles = {}, clients = {} },
+      expected_err = 'missing required property server',
     },
     {
       name = 'clients is empty object',
-      payload = { server = { pid = 100 }, clients = vim.empty_dict() },
+      payload = { server = { pid = 100 }, watchedFiles = {}, clients = vim.empty_dict() },
+      expected_err = '$.clients: expected array',
     },
     {
       name = 'clients is map',
-      payload = { server = { pid = 100 }, clients = { a = 1 } },
+      payload = { server = { pid = 100 }, watchedFiles = {}, clients = { a = 1 } },
+      expected_err = '$.clients: expected array',
     },
     {
       name = 'name exceeds 256 characters',
-      payload = { server = { pid = 100 }, clients = { { id = 1, name = string.rep('a', 257), isEditor = false } } },
+      payload = {
+        server = { pid = 100 },
+        watchedFiles = {},
+        clients = { { id = 1, name = string.rep('a', 257), isEditor = false, watchedFiles = {} } },
+      },
+      expected_err = '$.clients[1].name: string exceeds maxLength 256',
     },
     {
       name = 'client pid exceeds u32 max',
-      payload = { server = { pid = 100 }, clients = { { id = 1, name = '', isEditor = false, pid = 4294967296 } } },
+      payload = {
+        server = { pid = 100 },
+        watchedFiles = {},
+        clients = { { id = 1, name = '', isEditor = false, pid = 4294967296, watchedFiles = {} } },
+      },
+      expected_err = '$.clients[1].pid: integer above maximum 4294967295',
     },
     {
       name = 'server pid is float',
-      payload = { server = { pid = 12.5 }, clients = {} },
+      payload = { server = { pid = 12.5 }, watchedFiles = {}, clients = {} },
+      expected_err = '$.server.pid: expected integer',
     },
     {
       name = 'client pid is float',
-      payload = { server = { pid = 100 }, clients = { { id = 1, name = '', isEditor = false, pid = 12.5 } } },
+      payload = {
+        server = { pid = 100 },
+        watchedFiles = {},
+        clients = { { id = 1, name = '', isEditor = false, pid = 12.5, watchedFiles = {} } },
+      },
+      expected_err = '$.clients[1].pid: expected integer',
+    },
+    {
+      name = 'missing root watchedFiles',
+      payload = { server = { pid = 100 }, clients = {} },
+      expected_err = 'missing required property watchedFiles',
+    },
+    {
+      name = 'missing client watchedFiles',
+      payload = {
+        server = { pid = 100 },
+        watchedFiles = {},
+        clients = { { id = 1, name = '', isEditor = false } },
+      },
+      expected_err = '$.clients[1]: missing required property watchedFiles',
+    },
+    {
+      name = 'snake_case watched_files on root',
+      payload = { server = { pid = 100 }, watchedFiles = {}, watched_files = {}, clients = {} },
+      expected_err = '$: unexpected property watched_files',
+    },
+    {
+      name = 'snake_case watched_files on client',
+      payload = {
+        server = { pid = 100 },
+        watchedFiles = {},
+        clients = { { id = 1, name = '', isEditor = false, watchedFiles = {}, watched_files = {} } },
+      },
+      expected_err = '$.clients[1]: unexpected property watched_files',
+    },
+    {
+      name = 'empty string item in root watchedFiles',
+      payload = { server = { pid = 100 }, watchedFiles = { '' }, clients = {} },
+      expected_err = '$.watchedFiles[1]: string shorter than minLength 1',
+    },
+    {
+      name = 'empty string item in client watchedFiles',
+      payload = {
+        server = { pid = 100 },
+        watchedFiles = {},
+        clients = { { id = 1, name = '', isEditor = false, watchedFiles = { '' } } },
+      },
+      expected_err = '$.clients[1].watchedFiles[1]: string shorter than minLength 1',
+    },
+    {
+      name = 'root watchedFiles item exceeds 1024 chars',
+      payload = { server = { pid = 100 }, watchedFiles = { string.rep('a', 1025) }, clients = {} },
+      expected_err = '$.watchedFiles[1]: string exceeds maxLength 1024',
+    },
+    {
+      name = 'client watchedFiles item exceeds 1024 chars',
+      payload = {
+        server = { pid = 100 },
+        watchedFiles = {},
+        clients = { { id = 1, name = '', isEditor = false, watchedFiles = { string.rep('a', 1025) } } },
+      },
+      expected_err = '$.clients[1].watchedFiles[1]: string exceeds maxLength 1024',
+    },
+    {
+      name = 'duplicate item in root watchedFiles',
+      payload = { server = { pid = 100 }, watchedFiles = { 'app.js', 'app.js' }, clients = {} },
+      expected_err = '$.watchedFiles: array contains duplicate item (uniqueItems)',
+    },
+    {
+      name = 'duplicate item in client watchedFiles',
+      payload = {
+        server = { pid = 100 },
+        watchedFiles = {},
+        clients = { { id = 1, name = '', isEditor = false, watchedFiles = { 'app.js', 'app.js' } } },
+      },
+      expected_err = '$.clients[1].watchedFiles: array contains duplicate item (uniqueItems)',
+    },
+    {
+      name = 'non-string item in root watchedFiles',
+      payload = { server = { pid = 100 }, watchedFiles = { 123 }, clients = {} },
+      expected_err = '$.watchedFiles[1]: expected string',
+    },
+    {
+      name = 'non-string item in client watchedFiles',
+      payload = {
+        server = { pid = 100 },
+        watchedFiles = {},
+        clients = { { id = 1, name = '', isEditor = false, watchedFiles = { true } } },
+      },
+      expected_err = '$.clients[1].watchedFiles[1]: expected string',
+    },
+    {
+      name = 'map instead of array for root watchedFiles',
+      payload = { server = { pid = 100 }, watchedFiles = { a = 'b' }, clients = {} },
+      expected_err = '$.watchedFiles: expected array',
+    },
+    {
+      name = 'map instead of array for client watchedFiles',
+      payload = {
+        server = { pid = 100 },
+        watchedFiles = {},
+        clients = { { id = 1, name = '', isEditor = false, watchedFiles = { a = 'b' } } },
+      },
+      expected_err = '$.clients[1].watchedFiles: expected array',
     },
   }
 
   for i = 1, #invalid_cases do
     local case = invalid_cases[i]
-    local ok = validate_schema(status_schema, status_schema, case.payload, '$')
+    local ok, err = validate_schema(status_schema, status_schema, case.payload, '$')
     if ok then
       error('schema validator unexpectedly accepted: ' .. case.name)
     end
+    eq(type(err) == 'string' and err:find(case.expected_err, 1, true) ~= nil, true)
   end
 end
 
 T['empty state returns server pid and raw empty clients array'] = function()
   local child_pid = child.lua_get('math.floor(vim.uv.os_getpid())')
   local res = get_status()
+  eq(res.body:find('"watchedFiles":[]', 1, true) ~= nil, true)
   eq(res.body:find('"clients":[]', 1, true) ~= nil, true)
-  eq(res.decoded, { server = { pid = child_pid }, clients = {} })
+  eq(res.decoded, { server = { pid = child_pid }, watchedFiles = {}, clients = {} })
 end
 
 T['uninitialized WebSocket client appears without pid field'] = function()
@@ -603,8 +791,9 @@ T['uninitialized WebSocket client appears without pid field'] = function()
   local res = wait_status(function(decoded)
     return #decoded.clients == 1
   end)
+  eq(res.decoded.watchedFiles, {})
   eq(res.decoded.clients, {
-    { id = 1, name = '', isEditor = false },
+    { id = 1, name = '', isEditor = false, watchedFiles = {} },
   })
   eq(res.decoded.clients[1].pid, nil)
 end
@@ -614,15 +803,17 @@ T['editor INIT with pid > 0 and watcher INIT with pid = 0'] = function()
   local watcher = connect_ws(true)
 
   editor.send(0x2, make_init_payload(1, 12345, 'Neovim'))
+  expect_watched_files(editor)
   editor.echo('editor-init')
 
   watcher.send(0x2, make_init_payload(0, 0, 'Browser'))
   watcher.echo('watcher-init')
 
   local res = get_status()
+  eq(res.decoded.watchedFiles, {})
   eq(res.decoded.clients, {
-    { id = 1, name = 'Neovim', isEditor = true, pid = 12345 },
-    { id = 2, name = 'Browser', isEditor = false },
+    { id = 1, name = 'Neovim', isEditor = true, pid = 12345, watchedFiles = {} },
+    { id = 2, name = 'Browser', isEditor = false, watchedFiles = {} },
   })
   eq(res.decoded.clients[2].pid, nil)
 end
@@ -633,15 +824,18 @@ T['high-bit unsigned u32 pid and multibyte UTF-8 name'] = function()
 
   local utf8_name = 'neovim-日本語-🚀'
   c1.send(0x2, make_init_payload(1, 0x80000000, 'high-bit'))
+  expect_watched_files(c1)
   c1.echo('c1-init')
 
   c2.send(0x2, make_init_payload(1, 0xFFFFFFFF, utf8_name))
+  expect_watched_files(c2)
   c2.echo('c2-init')
 
   local res = get_status()
+  eq(res.decoded.watchedFiles, {})
   eq(res.decoded.clients, {
-    { id = 1, name = 'high-bit', isEditor = true, pid = 2147483648 },
-    { id = 2, name = utf8_name, isEditor = true, pid = 4294967295 },
+    { id = 1, name = 'high-bit', isEditor = true, pid = 2147483648, watchedFiles = {} },
+    { id = 2, name = utf8_name, isEditor = true, pid = 4294967295, watchedFiles = {} },
   })
 end
 
@@ -649,22 +843,24 @@ T['repeat valid INIT updates in place and pid = 0 clears pid'] = function()
   local ws = connect_ws(true)
 
   ws.send(0x2, make_init_payload(1, 5555, 'First'))
+  expect_watched_files(ws)
   ws.echo('init-1')
   eq(get_status().decoded.clients, {
-    { id = 1, name = 'First', isEditor = true, pid = 5555 },
+    { id = 1, name = 'First', isEditor = true, pid = 5555, watchedFiles = {} },
   })
 
   ws.send(0x2, make_init_payload(0, 9999, 'Second'))
   ws.echo('init-2')
   eq(get_status().decoded.clients, {
-    { id = 1, name = 'Second', isEditor = false, pid = 9999 },
+    { id = 1, name = 'Second', isEditor = false, pid = 9999, watchedFiles = {} },
   })
 
   ws.send(0x2, make_init_payload(1, 0, 'Cleared'))
+  expect_watched_files(ws)
   ws.echo('init-3')
   local cleared = get_status()
   eq(cleared.decoded.clients, {
-    { id = 1, name = 'Cleared', isEditor = true },
+    { id = 1, name = 'Cleared', isEditor = true, watchedFiles = {} },
   })
   eq(cleared.decoded.clients[1].pid, nil)
 
@@ -672,7 +868,7 @@ T['repeat valid INIT updates in place and pid = 0 clears pid'] = function()
   ws.echo('init-4')
   local emptied = get_status()
   eq(emptied.decoded.clients, {
-    { id = 1, name = '', isEditor = false },
+    { id = 1, name = '', isEditor = false, watchedFiles = {} },
   })
   eq(emptied.decoded.clients[1].pid, nil)
 end
@@ -681,10 +877,11 @@ T['malformed INIT returns LOG(ERROR) and preserves existing state'] = function()
   local ws = connect_ws(true)
 
   ws.send(0x2, make_init_payload(1, 4242, 'Stable'))
+  expect_watched_files(ws)
   ws.echo('valid-init')
   local baseline = get_status().decoded.clients
   eq(baseline, {
-    { id = 1, name = 'Stable', isEditor = true, pid = 4242 },
+    { id = 1, name = 'Stable', isEditor = true, pid = 4242, watchedFiles = {} },
   })
 
   local malformed_payloads = {
@@ -715,16 +912,18 @@ T['monotonic ids, ascending sort, and disconnect cleanup'] = function()
   local c3 = connect_ws(true)
 
   c1.send(0x2, make_init_payload(1, 101, 'one'))
+  expect_watched_files(c1)
   c1.echo('c1')
   c2.send(0x2, make_init_payload(0, 0, 'two'))
   c2.echo('c2')
   c3.send(0x2, make_init_payload(1, 103, 'three'))
+  expect_watched_files(c3)
   c3.echo('c3')
 
   eq(get_status().decoded.clients, {
-    { id = 1, name = 'one', isEditor = true, pid = 101 },
-    { id = 2, name = 'two', isEditor = false },
-    { id = 3, name = 'three', isEditor = true, pid = 103 },
+    { id = 1, name = 'one', isEditor = true, pid = 101, watchedFiles = {} },
+    { id = 2, name = 'two', isEditor = false, watchedFiles = {} },
+    { id = 3, name = 'three', isEditor = true, pid = 103, watchedFiles = {} },
   })
 
   -- Clean WebSocket close for client 2
@@ -750,17 +949,18 @@ T['monotonic ids, ascending sort, and disconnect cleanup'] = function()
 
   local res = get_status()
   eq(res.decoded.clients, {
-    { id = 3, name = 'three', isEditor = true, pid = 103 },
-    { id = 4, name = 'four', isEditor = false },
+    { id = 3, name = 'three', isEditor = true, pid = 103, watchedFiles = {} },
+    { id = 4, name = 'four', isEditor = false, watchedFiles = {} },
   })
 end
 
 T['server restart resets clients and restarts ids at 1'] = function()
   local c1 = connect_ws(true)
   c1.send(0x2, make_init_payload(1, 111, 'before-restart'))
+  expect_watched_files(c1)
   c1.echo('before')
   eq(get_status().decoded.clients, {
-    { id = 1, name = 'before-restart', isEditor = true, pid = 111 },
+    { id = 1, name = 'before-restart', isEditor = true, pid = 111, watchedFiles = {} },
   })
 
   close_all_clients()
@@ -768,15 +968,133 @@ T['server restart resets clients and restarts ids at 1'] = function()
   start_child_server()
 
   local after_restart = get_status()
+  eq(after_restart.body:find('"watchedFiles":[]', 1, true) ~= nil, true)
   eq(after_restart.body:find('"clients":[]', 1, true) ~= nil, true)
+  eq(after_restart.decoded.watchedFiles, {})
   eq(after_restart.decoded.clients, {})
 
   local c2 = connect_ws(true)
   c2.send(0x2, make_init_payload(0, 0, 'after-restart'))
   c2.echo('after')
   eq(get_status().decoded.clients, {
-    { id = 1, name = 'after-restart', isEditor = false },
+    { id = 1, name = 'after-restart', isEditor = false, watchedFiles = {} },
   })
+end
+
+T['watchedFiles shows verbatim per-client keys and normalized deduplicated root'] = function()
+  local c1 = connect_ws(true)
+  local c2 = connect_ws(true)
+
+  c1.send(0x2, make_watch_file_payload('./app.js'))
+  c1.send(0x2, make_watch_file_payload('src\\z.ts'))
+  c1.send(0x2, make_watch_file_payload('app.js'))
+  c1.echo('c1-watch')
+
+  c2.send(0x2, make_watch_file_payload('src/z.ts'))
+  c2.send(0x2, make_watch_file_payload('/a.lua'))
+  c2.echo('c2-watch')
+
+  local res = get_status()
+  eq(res.decoded.watchedFiles, { 'a.lua', 'app.js', 'src/z.ts' })
+  eq(res.decoded.clients, {
+    { id = 1, name = '', isEditor = false, watchedFiles = { './app.js', 'app.js', 'src\\z.ts' } },
+    { id = 2, name = '', isEditor = false, watchedFiles = { '/a.lua', 'src/z.ts' } },
+  })
+end
+
+T['UNWATCH_FILE removes exact raw key and respects shared refcounts'] = function()
+  local c1 = connect_ws(true)
+  local c2 = connect_ws(true)
+
+  c1.send(0x2, make_watch_file_payload('./app.js'))
+  c1.send(0x2, make_watch_file_payload('src\\z.ts'))
+  c1.send(0x2, make_watch_file_payload('app.js'))
+  c1.echo('c1-watch')
+
+  c2.send(0x2, make_watch_file_payload('src/z.ts'))
+  c2.send(0x2, make_watch_file_payload('/a.lua'))
+  c2.echo('c2-watch')
+
+  c1.send(0x2, make_unwatch_file_payload('./app.js'))
+  c1.echo('c1-unwatch-1')
+  local step1 = get_status()
+  eq(step1.decoded.watchedFiles, { 'a.lua', 'app.js', 'src/z.ts' })
+  eq(step1.decoded.clients[1].watchedFiles, { 'app.js', 'src\\z.ts' })
+  eq(step1.decoded.clients[2].watchedFiles, { '/a.lua', 'src/z.ts' })
+
+  c1.send(0x2, make_unwatch_file_payload('app.js'))
+  c1.echo('c1-unwatch-2')
+  local step2 = get_status()
+  eq(step2.decoded.watchedFiles, { 'a.lua', 'src/z.ts' })
+  eq(step2.decoded.clients[1].watchedFiles, { 'src\\z.ts' })
+  eq(step2.decoded.clients[2].watchedFiles, { '/a.lua', 'src/z.ts' })
+
+  c1.send(0x2, make_unwatch_file_payload('src\\z.ts'))
+  c1.echo('c1-unwatch-3')
+  local step3 = get_status()
+  eq(step3.body:find('"watchedFiles":[]', 1, true) ~= nil, true)
+  eq(step3.decoded.watchedFiles, { 'a.lua', 'src/z.ts' })
+  eq(step3.decoded.clients[1].watchedFiles, {})
+  eq(step3.decoded.clients[2].watchedFiles, { '/a.lua', 'src/z.ts' })
+end
+
+T['disconnect cleanup removes watches on clean close and abrupt TCP disconnect'] = function()
+  local watcher_a = connect_ws(true)
+  local watcher_b = connect_ws(true)
+
+  watcher_a.send(0x2, make_watch_file_payload('clean.js'))
+  watcher_a.send(0x2, make_watch_file_payload('shared.js'))
+  watcher_a.echo('a-watch')
+
+  watcher_b.send(0x2, make_watch_file_payload('shared.js'))
+  watcher_b.send(0x2, make_watch_file_payload('abrupt.js'))
+  watcher_b.echo('b-watch')
+
+  local initial = get_status()
+  eq(initial.decoded.watchedFiles, { 'abrupt.js', 'clean.js', 'shared.js' })
+
+  -- Clean WebSocket close for Watcher A
+  watcher_a.send(0x8, string.char(0x03, 0xe8))
+  local close_frame = watcher_a.recv_frame(2000)
+  eq(close_frame ~= nil, true)
+  ---@cast close_frame WtrWsFrame
+  eq(close_frame.opcode, 0x8)
+  eq(watcher_a.wait_closed(2000), true)
+  watcher_a.close()
+
+  local after_clean = wait_status(function(decoded)
+    return #decoded.clients == 1 and decoded.clients[1].id == 2
+  end)
+  eq(after_clean.decoded.watchedFiles, { 'abrupt.js', 'shared.js' })
+  eq(after_clean.decoded.clients[1].watchedFiles, { 'abrupt.js', 'shared.js' })
+
+  -- Abrupt TCP close for Watcher B
+  watcher_b.close()
+
+  local after_abrupt = wait_status(function(decoded)
+    return #decoded.clients == 0
+  end)
+  eq(after_abrupt.body:find('"watchedFiles":[]', 1, true) ~= nil, true)
+  eq(after_abrupt.body:find('"clients":[]', 1, true) ~= nil, true)
+  eq(after_abrupt.decoded.watchedFiles, {})
+  eq(after_abrupt.decoded.clients, {})
+end
+
+T['server restart resets watchedFiles to empty array'] = function()
+  local watcher = connect_ws(true)
+  watcher.send(0x2, make_watch_file_payload('persist-check.js'))
+  watcher.echo('watch')
+  eq(get_status().decoded.watchedFiles, { 'persist-check.js' })
+
+  close_all_clients()
+  child.cmd('WtrDisable')
+  start_child_server()
+
+  local after_restart = get_status()
+  eq(after_restart.body:find('"watchedFiles":[]', 1, true) ~= nil, true)
+  eq(after_restart.body:find('"clients":[]', 1, true) ~= nil, true)
+  eq(after_restart.decoded.watchedFiles, {})
+  eq(after_restart.decoded.clients, {})
 end
 
 return T

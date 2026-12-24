@@ -177,6 +177,35 @@ M.encode_frame = function(opcode, payload)
   return M.encode_frame_header(opcode, #payload) .. payload
 end
 
+---Build scatter-gather chunks `{ frame_header, ...non_empty_payload_parts }` for `uv_stream_t:write`
+---without concatenating payload slices.
+---@param opcode integer
+---@param payload string|string[]
+---@return string[]
+M.build_frame_chunks = function(opcode, payload)
+  if type(payload) == 'string' then
+    local header = M.encode_frame_header(opcode, #payload)
+    if #payload > 0 then
+      return { header, payload }
+    end
+    return { header }
+  end
+
+  local total_len = 0
+  for _, part in ipairs(payload) do
+    total_len = total_len + #part
+  end
+
+  ---@type string[]
+  local chunks = { M.encode_frame_header(opcode, total_len) }
+  for _, part in ipairs(payload) do
+    if #part > 0 then
+      chunks[#chunks + 1] = part
+    end
+  end
+  return chunks
+end
+
 ---Encode a WebSocket Close frame with a 2-byte big-endian status code and optional reason.
 ---@param code integer
 ---@param reason? string
@@ -425,13 +454,13 @@ end
 
 ---@param client uv.uv_tcp_t
 ---@param opcode integer
----@param payload string
+---@param payload string|string[]
 ---@return boolean ok
 local function write_frame(client, opcode, payload)
   if client:is_closing() or client:get_write_queue_size() > MAX_WRITE_QUEUE_BYTES then
     return false
   end
-  local req = client:write({ M.encode_frame_header(opcode, #payload), payload })
+  local req = client:write(M.build_frame_chunks(opcode, payload))
   return req ~= nil
 end
 

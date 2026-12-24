@@ -115,10 +115,11 @@ T['GET /status returns JSON and ignores trailing slashes and query params'] = fu
     eq(res.status_line, 'HTTP/1.1 200 OK')
     eq(res.raw:find('Content-Type: application/json; charset=utf-8\r\n', 1, true) ~= nil, true)
     eq(res.raw:find('Cache-Control: no-store\r\n', 1, true) ~= nil, true)
+    eq(res.body:find('"watchedFiles":[]', 1, true) ~= nil, true)
     eq(res.body:find('"clients":[]', 1, true) ~= nil, true)
     local decoded = vim.json.decode(res.body)
     eq(decoded.status, nil)
-    eq(decoded, { server = { pid = child_pid }, clients = {} })
+    eq(decoded, { server = { pid = child_pid }, watchedFiles = {}, clients = {} })
   end
 
   local post_res = http_request('POST', {}, '/status')

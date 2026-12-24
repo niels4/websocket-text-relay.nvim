@@ -5,7 +5,7 @@
   "description": "JSON response returned by GET /status on the websocket-text-relay.nvim server.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["server", "clients"],
+  "required": ["server", "watchedFiles", "clients"],
   "properties": {
     "server": {
       "type": "object",
@@ -21,6 +21,17 @@
         }
       }
     },
+    "watchedFiles": {
+      "type": "array",
+      "description": "Deduplicated global normalized watched file suffixes, sorted ascending.",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 1024,
+        "description": "Normalized watched file suffix (up to 1024 UTF-8 bytes)."
+      }
+    },
     "clients": {
       "type": "array",
       "description": "Connected WebSocket clients, sorted ascending by monotonic connection id.",
@@ -34,7 +45,7 @@
       "type": "object",
       "description": "State of a connected WebSocket client.",
       "additionalProperties": false,
-      "required": ["id", "name", "isEditor"],
+      "required": ["id", "name", "isEditor", "watchedFiles"],
       "properties": {
         "id": {
           "type": "integer",
@@ -55,6 +66,17 @@
           "minimum": 1,
           "maximum": 4294967295,
           "description": "Optional OS process ID reported in INIT; omitted when absent or 0."
+        },
+        "watchedFiles": {
+          "type": "array",
+          "description": "Exact watched suffix keys registered by this client via WATCH_FILE, sorted ascending.",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "Exact raw watched suffix key from WATCH_FILE (up to 1024 UTF-8 bytes)."
+          }
         }
       }
     }

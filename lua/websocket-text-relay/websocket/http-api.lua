@@ -14,9 +14,11 @@ local M = {}
 ---@field name string
 ---@field isEditor boolean
 ---@field pid? integer
+---@field watchedFiles string[]
 
 ---@class StatusResponse
 ---@field server StatusServerInfo
+---@field watchedFiles string[]
 ---@field clients StatusClientInfo[]
 
 ---@param send HttpSendFn
@@ -29,6 +31,7 @@ local function status(send)
       id = api_client.id,
       name = api_client.name,
       isEditor = api_client.is_editor,
+      watchedFiles = state.get_client_watched_files(api_client),
     }
     if api_client.pid ~= nil and api_client.pid > 0 then
       entry.pid = api_client.pid
@@ -44,6 +47,7 @@ local function status(send)
     server = {
       pid = math.floor(vim.uv.os_getpid()),
     },
+    watchedFiles = state.get_watched_files(),
     clients = clients,
   }
   send(response)

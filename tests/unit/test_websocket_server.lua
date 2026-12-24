@@ -600,6 +600,56 @@ T['P-01 encode_frame_header produces exact 2-, 4-, and 10-byte headers matching 
   end
 end
 
+T['build_frame_chunks handles empty and small string payloads'] = function()
+  local empty_chunks = ws_server.build_frame_chunks(0x2, '')
+  eq(#empty_chunks, 1)
+  eq(empty_chunks[1], ws_server.encode_frame(0x2, ''))
+
+  local small_chunks = ws_server.build_frame_chunks(0x2, 'hello')
+  eq(#small_chunks, 2)
+  eq(small_chunks[2], 'hello')
+  eq(table.concat(small_chunks), ws_server.encode_frame(0x2, 'hello'))
+end
+
+T['build_frame_chunks skips empty parts and avoids concatenating multi-part arrays'] = function()
+  local chunks = ws_server.build_frame_chunks(0x2, { '', 'abc', '', 'def', '' })
+  eq(#chunks, 3)
+  eq(chunks[2], 'abc')
+  eq(chunks[3], 'def')
+  eq(table.concat(chunks), ws_server.encode_frame(0x2, 'abcdef'))
+
+  local all_empty = ws_server.build_frame_chunks(0x2, { '', '' })
+  eq(#all_empty, 1)
+  eq(all_empty[1], ws_server.encode_frame(0x2, ''))
+end
+
+T['build_frame_chunks encodes 16-bit and 64-bit extended headers across multi-part arrays'] = function()
+  local hdr126 = 'header'
+  local body120 = string.rep('b', 120)
+  local chunks126 = ws_server.build_frame_chunks(0x2, { hdr126, body120 })
+  eq(#chunks126, 3)
+  eq(#chunks126[1], 4)
+  eq(chunks126[2], hdr126)
+  eq(chunks126[3], body120)
+  eq(table.concat(chunks126), ws_server.encode_frame(0x2, hdr126 .. body120))
+
+  local hdr300 = 'meta:'
+  local body295 = string.rep('z', 295)
+  local chunks300 = ws_server.build_frame_chunks(0x2, { hdr300, body295 })
+  eq(#chunks300, 3)
+  eq(#chunks300[1], 4)
+  eq(table.concat(chunks300), ws_server.encode_frame(0x2, hdr300 .. body295))
+
+  local hdr64 = 'H'
+  local body64 = string.rep('x', 65536)
+  local chunks64 = ws_server.build_frame_chunks(0x2, { hdr64, body64 })
+  eq(#chunks64, 3)
+  eq(#chunks64[1], 10)
+  eq(chunks64[2], hdr64)
+  eq(chunks64[3], body64)
+  eq(table.concat(chunks64), ws_server.encode_frame(0x2, hdr64 .. body64))
+end
+
 T['P-04 decode_frame_buffer unmasks accurately across all 4 alignments, lengths, and masks'] = function()
   local lengths = { 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 65, 125, 126, 257, 1024 }
   local masks = {
