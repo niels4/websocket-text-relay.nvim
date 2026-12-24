@@ -722,25 +722,27 @@ end
 ---@param opts HttpServerOpts
 ---@return integer? port
 ---@return string? err
+---@return string? err_code
 M.start = function(opts)
   if server then
-    return M.get_port(), nil
+    return M.get_port(), nil, nil
   end
 
   local max_connections = opts.max_connections or DEFAULT_MAX_CONNECTIONS
 
-  local tcp, tcp_err = vim.uv.new_tcp()
+  local tcp, tcp_err, tcp_err_code = vim.uv.new_tcp()
   if not tcp then
-    return nil, tostring(tcp_err)
+    return nil, tostring(tcp_err), type(tcp_err_code) == 'string' and tcp_err_code or nil
   end
 
-  local pcall_ok, bind_ok, bind_err = pcall(function()
+  local pcall_ok, bind_ok, bind_err, bind_err_code = pcall(function()
     return tcp:bind(opts.host, opts.port)
   end)
   if not pcall_ok or not bind_ok then
     tcp:close()
     local err_msg = tostring(not pcall_ok and bind_ok or bind_err)
-    return nil, err_msg
+    local err_code = (pcall_ok and type(bind_err_code) == 'string') and bind_err_code or nil
+    return nil, err_msg, err_code
   end
 
   local sockname = tcp:getsockname()
@@ -752,7 +754,7 @@ M.start = function(opts)
     allowed_hosts = opts.allowed_hosts,
   })
 
-  local listen_ok, listen_err = tcp:listen(128, function(conn_err)
+  local listen_ok, listen_err, listen_err_code = tcp:listen(128, function(conn_err)
     if conn_err then
       return
     end
@@ -780,24 +782,24 @@ M.start = function(opts)
 
   if not listen_ok then
     tcp:close()
-    return nil, tostring(listen_err)
+    return nil, tostring(listen_err), type(listen_err_code) == 'string' and listen_err_code or nil
   end
 
   server = tcp
-  return bound_port, nil
+  return bound_port, nil, nil
 end
 
 M.stop = function()
-  for client in pairs(clients) do
-    M.close_client(client)
-  end
-
   if server then
     local handle = server
     server = nil
     if not handle:is_closing() then
       handle:close()
     end
+  end
+
+  for client in pairs(clients) do
+    M.close_client(client)
   end
 end
 

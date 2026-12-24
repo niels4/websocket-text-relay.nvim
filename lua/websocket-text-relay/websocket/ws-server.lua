@@ -167,12 +167,13 @@ end
 ---@param opts WtrOptions
 ---@return integer? port
 ---@return string? err
+---@return string? err_code
 M.start = function(opts)
   if http_server.is_running() then
-    return http_server.get_port(), nil
+    return http_server.get_port(), nil, nil
   end
 
-  local port, err = http_server.start({
+  local port, err, err_code = http_server.start({
     host = opts.host,
     port = opts.port,
     allow_network_access = opts.allow_network_access,
@@ -180,10 +181,10 @@ M.start = function(opts)
     on_upgrade = handle_upgrade,
   })
   if not port then
-    return nil, err
+    return nil, err, err_code
   end
 
-  return port, nil
+  return port, nil, nil
 end
 
 M.stop = function()

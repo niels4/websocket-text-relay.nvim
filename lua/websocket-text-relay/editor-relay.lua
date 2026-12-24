@@ -7,6 +7,8 @@ local ws_client = require('websocket-text-relay.websocket.ws-client')
 ---@field host string
 ---@field port integer
 ---@field updates_per_second number
+---@field on_open? fun()
+---@field on_close? fun(code?: integer, reason?: string)
 
 ---@class WtrAttachedBuf
 ---@field active boolean
@@ -404,6 +406,9 @@ M.start = function(opts)
       if init_payload then
         active_client.send_binary(init_payload)
       end
+      if opts.on_open ~= nil then
+        opts.on_open()
+      end
     end,
 
     on_message = function(payload)
@@ -413,14 +418,19 @@ M.start = function(opts)
       handle_server_message(payload)
     end,
 
-    on_close = function()
+    on_close = function(code, reason)
       if session_id ~= my_session then
         return
       end
+      running = false
       client = nil
       watched_suffixes = {}
       received_initial_watched_files = false
+      vim.api.nvim_create_augroup(AUGROUP_NAME, { clear = true })
       deactivate_all_buffers()
+      if opts.on_close ~= nil then
+        opts.on_close(code, reason)
+      end
     end,
   })
 end

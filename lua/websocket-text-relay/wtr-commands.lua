@@ -1,6 +1,5 @@
-local editor_relay = require('websocket-text-relay.editor-relay')
 local options = require('websocket-text-relay.options')
-local server_thread = require('websocket-text-relay.websocket.server-thread')
+local relay_manager = require('websocket-text-relay.relay-manager')
 local M = {}
 
 local TOGGLE_GUARD_MS = 1000
@@ -10,30 +9,34 @@ local last_enabled_ms = nil
 
 ---@return boolean
 M.is_enabled = function()
-  return server_thread.is_running()
+  return relay_manager.is_enabled()
+end
+
+---@return boolean
+M.is_server = function()
+  return relay_manager.is_server()
+end
+
+---@return WtrRelayRole
+M.get_role = function()
+  return relay_manager.get_role()
 end
 
 ---@return integer?
 M.get_port = function()
-  return server_thread.get_port()
+  return relay_manager.get_port()
 end
 
 ---@return boolean, string?
 M.enable = function()
-  if server_thread.is_running() then
+  if relay_manager.is_enabled() then
     return true, nil
   end
 
-  local port, err = server_thread.start(options.opts)
-  if not port then
+  local ok, err = relay_manager.enable(options.opts)
+  if not ok then
     return false, err
   end
-
-  editor_relay.start({
-    host = options.opts.host,
-    port = port,
-    updates_per_second = options.opts.updates_per_second,
-  })
 
   last_enabled_ms = vim.uv.now()
   vim.notify('WTR Enabled')
@@ -41,19 +44,15 @@ M.enable = function()
 end
 
 M.disable = function()
-  if not server_thread.is_running() and not editor_relay.is_running() then
-    return
-  end
-
   last_enabled_ms = nil
-  editor_relay.stop()
-  server_thread.stop()
-  vim.notify('WTR disabled')
+  if relay_manager.disable() then
+    vim.notify('WTR disabled')
+  end
 end
 
 M.toggle = function()
-  if server_thread.is_running() then
-    -- Prevent toggle from disabling the server immediately after starting up.
+  if M.is_enabled() then
+    -- Prevent toggle from disabling the relay immediately after starting up.
     if last_enabled_ms ~= nil and (vim.uv.now() - last_enabled_ms) <= TOGGLE_GUARD_MS then
       return
     end

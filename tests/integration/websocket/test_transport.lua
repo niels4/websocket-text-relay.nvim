@@ -397,14 +397,14 @@ T['S-03 & P-03 http_server upgrades with 12 KiB pipelined binary payload and rej
   eq(vim.startswith(resp431, 'HTTP/1.1 431 Request Header Fields Too Large'), true)
 end
 
-T['S-04 http_server.start returns nil, err for invalid host without throwing or notifying'] = function()
+T['S-04 http_server.start returns nil, err, nil for invalid host without throwing or notifying'] = function()
   ---@type string[]
   local notifications = {}
   local orig_notify = vim.notify
   vim.notify = function(msg)
     table.insert(notifications, msg)
   end
-  local ok, port, err = pcall(http_server.start, {
+  local ok, port, err, err_code = pcall(http_server.start, {
     host = 'not-an-ip-address',
     port = 0,
     on_upgrade = function(client)
@@ -416,8 +416,140 @@ T['S-04 http_server.start returns nil, err for invalid host without throwing or 
   eq(ok, true)
   eq(port, nil)
   eq(err ~= nil, true)
+  eq(err_code, nil)
   eq(http_server.is_running(), false)
   eq(#notifications, 0)
+end
+
+---@param listen boolean
+---@return uv.uv_tcp_t sock
+---@return integer port
+local function bind_ephemeral(listen)
+  local sock = assert(vim.uv.new_tcp(), 'failed to create holder tcp socket')
+  local bind_ok, bind_err = sock:bind('127.0.0.1', 0)
+  if not bind_ok then
+    sock:close()
+    error('failed to bind holder socket: ' .. tostring(bind_err))
+  end
+  if listen then
+    local listen_ok, listen_err = sock:listen(16, function() end)
+    if not listen_ok then
+      sock:close()
+      error('failed to listen on holder socket: ' .. tostring(listen_err))
+    end
+  end
+  local info = assert(sock:getsockname(), 'failed to inspect holder socket name')
+  return sock, info.port
+end
+
+T['http_server.start and ws_server.start report EADDRINUSE when port is already bound and listening'] = function()
+  local holder, busy_port = bind_ephemeral(true)
+  local ok, run_err = pcall(function()
+    local hp, herr, hcode = http_server.start({
+      host = '127.0.0.1',
+      port = busy_port,
+      on_upgrade = function(client)
+        http_server.close_client(client)
+      end,
+    })
+    eq(hp, nil)
+    eq(type(herr) == 'string' and #herr > 0, true)
+    eq(hcode, 'EADDRINUSE')
+    eq(http_server.is_running(), false)
+
+    local wp, werr, wcode = ws_server.start({
+      host = '127.0.0.1',
+      port = busy_port,
+      updates_per_second = 30,
+      allow_network_access = false,
+      allowed_hosts = {},
+    })
+    eq(wp, nil)
+    eq(type(werr) == 'string' and #werr > 0, true)
+    eq(wcode, 'EADDRINUSE')
+    eq(ws_server.is_running(), false)
+  end)
+
+  if not holder:is_closing() then
+    holder:close()
+  end
+  if not ok then
+    error(run_err)
+  end
+end
+
+T['http_server.start and ws_server.start report EADDRINUSE when port is bound without listen'] = function()
+  local holder, busy_port = bind_ephemeral(false)
+  local ok, run_err = pcall(function()
+    local hp, herr, hcode = http_server.start({
+      host = '127.0.0.1',
+      port = busy_port,
+      on_upgrade = function(client)
+        http_server.close_client(client)
+      end,
+    })
+    eq(hp, nil)
+    eq(type(herr) == 'string' and #herr > 0, true)
+    eq(hcode, 'EADDRINUSE')
+    eq(http_server.is_running(), false)
+
+    local wp, werr, wcode = ws_server.start({
+      host = '127.0.0.1',
+      port = busy_port,
+      updates_per_second = 30,
+      allow_network_access = false,
+      allowed_hosts = {},
+    })
+    eq(wp, nil)
+    eq(type(werr) == 'string' and #werr > 0, true)
+    eq(wcode, 'EADDRINUSE')
+    eq(ws_server.is_running(), false)
+  end)
+
+  if not holder:is_closing() then
+    holder:close()
+  end
+  if not ok then
+    error(run_err)
+  end
+end
+
+T['http_server.start and ws_server.start report nil err_code for invalid host and EADDRNOTAVAIL for unreachable IP'] = function()
+  local wp_bad, werr_bad, wcode_bad = ws_server.start({
+    host = 'not-an-ip-address',
+    port = 0,
+    updates_per_second = 30,
+    allow_network_access = false,
+    allowed_hosts = {},
+  })
+  eq(wp_bad, nil)
+  eq(type(werr_bad) == 'string' and #werr_bad > 0, true)
+  eq(wcode_bad, nil)
+  eq(ws_server.is_running(), false)
+
+  local hp_unreach, herr_unreach, hcode_unreach = http_server.start({
+    host = '192.0.2.1',
+    port = 0,
+    on_upgrade = function(client)
+      http_server.close_client(client)
+    end,
+  })
+  eq(hp_unreach, nil)
+  eq(type(herr_unreach) == 'string' and #herr_unreach > 0, true)
+  eq(hcode_unreach, 'EADDRNOTAVAIL')
+  eq(http_server.is_running(), false)
+
+  local wp_unreach, werr_unreach, wcode_unreach = ws_server.start({
+    host = '192.0.2.1',
+    port = 0,
+    updates_per_second = 30,
+    allow_network_access = false,
+    allowed_hosts = {},
+  })
+  eq(wp_unreach, nil)
+  eq(type(werr_unreach) == 'string' and #werr_unreach > 0, true)
+  eq(wcode_unreach, 'EADDRNOTAVAIL')
+  eq(ws_server.is_running(), false)
 end
 
 T['S-07 double ws_server.start returns existing port without rebinding or notifying'] = function()

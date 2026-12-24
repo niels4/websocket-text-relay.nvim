@@ -15,7 +15,7 @@ local function worker_main(cfg_json, pkg_path, ready_w, stop_r)
   local ready_pipe_w = nil
   ---@type uv.uv_pipe_t?
   local stop_pipe = nil
-  ---@type { start: (fun(opts: WtrOptions): integer?, string?), stop: fun() }?
+  ---@type { start: (fun(opts: WtrOptions): integer?, string?, string?), stop: fun() }?
   local ws_server = nil
   local stopping = false
   local ready_sent = false
@@ -69,7 +69,7 @@ local function worker_main(cfg_json, pkg_path, ready_w, stop_r)
     end
   end
 
-  ---@param payload { ok: boolean, port?: integer, err?: string }
+  ---@param payload { ok: boolean, port?: integer, err?: string, err_code?: string }
   local function send_ready(payload)
     if ready_sent then
       return
@@ -78,6 +78,11 @@ local function worker_main(cfg_json, pkg_path, ready_w, stop_r)
 
     if payload.err ~= nil then
       payload.err = tostring(payload.err):sub(1, 512)
+    end
+    if type(payload.err_code) == 'string' then
+      payload.err_code = payload.err_code:sub(1, 64)
+    else
+      payload.err_code = nil
     end
 
     local ok_enc, encoded = pcall(vim.json.encode, payload)
@@ -139,10 +144,14 @@ local function worker_main(cfg_json, pkg_path, ready_w, stop_r)
     ws_server = require('websocket-text-relay.websocket.ws-server')
 
     ---@cast cfg WtrOptions
-    local port, start_err = ws_server.start(cfg)
+    local port, start_err, start_err_code = ws_server.start(cfg)
     if port == nil then
       shutdown()
-      send_ready({ ok = false, err = start_err or 'Failed to start WebSocket server' })
+      send_ready({
+        ok = false,
+        err = start_err or 'Failed to start WebSocket server',
+        err_code = type(start_err_code) == 'string' and start_err_code or nil,
+      })
       w_uv.run()
       return
     end
@@ -214,16 +223,17 @@ end
 ---@param start_timeout_ms? integer
 ---@return integer? port
 ---@return string? err
+---@return string? err_code
 M.start = function(opts, start_timeout_ms)
   if worker_thread ~= nil then
-    return bound_port, nil
+    return bound_port, nil, nil
   end
   if starting then
-    return nil, 'WebSocket server start already in progress'
+    return nil, 'WebSocket server start already in progress', nil
   end
   local in_fast_event = vim.in_fast_event ---@type fun(): boolean
   if in_fast_event() then
-    return nil, 'Cannot start WebSocket server from a fast event context'
+    return nil, 'Cannot start WebSocket server from a fast event context', nil
   end
 
   ---@type number
@@ -232,16 +242,16 @@ M.start = function(opts, start_timeout_ms)
     timeout_ms = start_timeout_ms
   end
   if type(timeout_ms) ~= 'number' or timeout_ms ~= timeout_ms or timeout_ms == math.huge or timeout_ms < 0 then
-    return nil, 'start_timeout_ms must be a non-negative number'
+    return nil, 'start_timeout_ms must be a non-negative number', nil
   end
 
   if type(opts) ~= 'table' then
-    return nil, 'opts must be a table'
+    return nil, 'opts must be a table', nil
   end
 
   local enc_ok, cfg_json = pcall(vim.json.encode, opts)
   if not enc_ok or type(cfg_json) ~= 'string' then
-    return nil, 'Failed to encode server options: ' .. tostring(cfg_json)
+    return nil, 'Failed to encode server options: ' .. tostring(cfg_json), nil
   end
 
   starting = true
@@ -293,11 +303,11 @@ M.start = function(opts, start_timeout_ms)
   end
 
   ---@param err_msg string
-  ---@return nil, string
+  ---@return nil, string, nil
   local function fail_pre_spawn(err_msg)
     cleanup_pre_spawn()
     starting = false
-    return nil, err_msg
+    return nil, err_msg, nil
   end
 
   local ready_fds, ready_pipe_err = vim.uv.pipe({ nonblock = true }, { nonblock = true })
@@ -366,8 +376,9 @@ M.start = function(opts, start_timeout_ms)
   close_ready_pipe()
 
   ---@param err_msg string
-  ---@return nil, string
-  local function abort_post_spawn(err_msg)
+  ---@param err_code? string
+  ---@return nil, string, string?
+  local function abort_post_spawn(err_msg, err_code)
     if stop_w_fd ~= nil then
       local fd = stop_w_fd
       stop_w_fd = nil
@@ -375,7 +386,7 @@ M.start = function(opts, start_timeout_ms)
     end
     thread:join()
     starting = false
-    return nil, err_msg
+    return nil, err_msg, err_code
   end
 
   if not wait_ok then
@@ -402,7 +413,8 @@ M.start = function(opts, start_timeout_ms)
 
   if decoded.ok ~= true then
     local err_msg = type(decoded.err) == 'string' and decoded.err ~= '' and decoded.err or 'Failed to start WebSocket server'
-    return abort_post_spawn(err_msg)
+    local err_code = (type(decoded.err_code) == 'string' and decoded.err_code ~= '') and decoded.err_code or nil
+    return abort_post_spawn(err_msg, err_code)
   end
 
   if type(decoded.port) ~= 'number' or decoded.port ~= decoded.port or decoded.port <= 0 or decoded.port > 65535 then
@@ -415,7 +427,7 @@ M.start = function(opts, start_timeout_ms)
   stop_w_fd = nil
   bound_port = port
   starting = false
-  return port, nil
+  return port, nil, nil
 end
 
 ---Synchronously signal the worker thread to shut down, join it (`thread:join()`),

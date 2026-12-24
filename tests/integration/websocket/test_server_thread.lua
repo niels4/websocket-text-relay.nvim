@@ -480,7 +480,7 @@ T['cleans up and recovers after busy-port and invalid-host startup failures'] = 
     assert(tcp:listen(128, function() end))
     local busy_port = tcp:getsockname().port
 
-    local st_port, st_err = server_thread.start({
+    local st_port, st_err, st_err_code = server_thread.start({
       host = '127.0.0.1',
       port = busy_port,
       updates_per_second = 30,
@@ -493,38 +493,52 @@ T['cleans up and recovers after busy-port and invalid-host startup failures'] = 
     require('websocket-text-relay').setup({ host = '127.0.0.1', port = busy_port })
     local cmd_ok, cmd_err = wtr.enable()
     local cmd_running = wtr.is_enabled()
+    local cmd_is_server = wtr.is_server()
     local cmd_get_port = wtr.get_port()
+
+    wtr.disable()
+    local after_disable_running = wtr.is_enabled()
+    local after_disable_port = wtr.get_port()
 
     if not tcp:is_closing() then
       tcp:close()
     end
 
     return {
+      busy_port = busy_port,
       st_port = st_port,
       st_err = st_err,
+      st_err_code = st_err_code,
       st_running = st_running,
       st_get_port = st_get_port,
       cmd_ok = cmd_ok,
       cmd_err = cmd_err,
       cmd_running = cmd_running,
+      cmd_is_server = cmd_is_server,
       cmd_get_port = cmd_get_port,
+      after_disable_running = after_disable_running,
+      after_disable_port = after_disable_port,
     }
   end)()]])
 
   eq(busy_result.st_port, nil)
   eq(type(busy_result.st_err) == 'string' and #busy_result.st_err > 0, true)
+  eq(busy_result.st_err_code, 'EADDRINUSE')
   eq(busy_result.st_running, false)
   eq(busy_result.st_get_port, nil)
-  eq(busy_result.cmd_ok, false)
-  eq(type(busy_result.cmd_err) == 'string' and #busy_result.cmd_err > 0, true)
-  eq(busy_result.cmd_running, false)
-  eq(busy_result.cmd_get_port, nil)
+  eq(busy_result.cmd_ok, true)
+  eq(busy_result.cmd_err, nil)
+  eq(busy_result.cmd_running, true)
+  eq(busy_result.cmd_is_server, false)
+  eq(busy_result.cmd_get_port, busy_result.busy_port)
+  eq(busy_result.after_disable_running, false)
+  eq(busy_result.after_disable_port, nil)
 
   local host_result = child.lua_get([[(function()
     local server_thread = require('websocket-text-relay.websocket.server-thread')
     local wtr = require('websocket-text-relay.wtr-commands')
 
-    local st_port, st_err = server_thread.start({
+    local st_port, st_err, st_err_code = server_thread.start({
       host = 'not-an-ip-address',
       port = 0,
       updates_per_second = 30,
@@ -542,6 +556,7 @@ T['cleans up and recovers after busy-port and invalid-host startup failures'] = 
     return {
       st_port = st_port,
       st_err = st_err,
+      st_err_code = st_err_code,
       st_running = st_running,
       st_get_port = st_get_port,
       cmd_ok = cmd_ok,
@@ -553,6 +568,7 @@ T['cleans up and recovers after busy-port and invalid-host startup failures'] = 
 
   eq(host_result.st_port, nil)
   eq(type(host_result.st_err) == 'string' and #host_result.st_err > 0, true)
+  eq(host_result.st_err_code, nil)
   eq(host_result.st_running, false)
   eq(host_result.st_get_port, nil)
   eq(host_result.cmd_ok, false)

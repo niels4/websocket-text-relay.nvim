@@ -59,17 +59,14 @@ end
 
 T['failed startup does not mark enabled or notify WTR Enabled'] = function()
   child.lua([[
-    local tcp = assert(vim.uv.new_tcp())
-    assert(tcp:bind('127.0.0.1', 0))
-    assert(tcp:listen(128, function() end))
-    _G._busy_tcp = tcp
-    _G._busy_port = tcp:getsockname().port
-    require('websocket-text-relay').setup({ port = _G._busy_port })
+    require('websocket-text-relay').setup({ host = 'not-an-ip-address', port = 0 })
   ]])
 
   child.cmd('WtrEnable')
 
   eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_enabled()]]), false)
+  eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_server()]]), false)
+  eq(child.lua_get([[require('websocket-text-relay.wtr-commands').get_role()]]), 'disabled')
   eq(child.lua_get([[require('websocket-text-relay.wtr-commands').get_port()]]), vim.NIL)
 
   local saw_enabled_msg = child.lua_get([[
@@ -83,12 +80,65 @@ T['failed startup does not mark enabled or notify WTR Enabled'] = function()
     end)()
   ]])
   eq(saw_enabled_msg, false)
+end
 
+T['WtrEnable enters client-only mode on busy port, guards WtrToggle, and disables cleanly'] = function()
   child.lua([[
-    if _G._busy_tcp and not _G._busy_tcp:is_closing() then
-      _G._busy_tcp:close()
+    _G._test_now = 0
+    vim.uv.now = function()
+      return _G._test_now
     end
+    local tcp = assert(vim.uv.new_tcp())
+    assert(tcp:bind('127.0.0.1', 0))
+    assert(tcp:listen(128, function() end))
+    _G._busy_tcp = tcp
+    _G._busy_port = tcp:getsockname().port
+    require('websocket-text-relay').setup({ host = '127.0.0.1', port = _G._busy_port })
   ]])
+
+  local ok, err = pcall(function()
+    local busy_port = child.lua_get('_G._busy_port')
+
+    child.cmd('WtrEnable')
+    eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_enabled()]]), true)
+    eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_server()]]), false)
+    eq(child.lua_get([[require('websocket-text-relay.wtr-commands').get_role()]]), 'client')
+    eq(child.lua_get([[require('websocket-text-relay.wtr-commands').get_port()]]), busy_port)
+    eq(child.lua_get('_G._test_notifications'), { 'WTR Enabled' })
+
+    -- At 0ms and 1000ms elapsed, WtrToggle guard blocks disable in client mode.
+    child.cmd('WtrToggle')
+    eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_enabled()]]), true)
+    eq(child.lua_get([[require('websocket-text-relay.wtr-commands').get_role()]]), 'client')
+    eq(child.lua_get([[require('websocket-text-relay.wtr-commands').get_port()]]), busy_port)
+    eq(child.lua_get('#_G._test_notifications'), 1)
+
+    child.lua('_G._test_now = 1000')
+    child.cmd('WtrToggle')
+    eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_enabled()]]), true)
+    eq(child.lua_get([[require('websocket-text-relay.wtr-commands').get_role()]]), 'client')
+    eq(child.lua_get([[require('websocket-text-relay.wtr-commands').get_port()]]), busy_port)
+    eq(child.lua_get('#_G._test_notifications'), 1)
+
+    child.cmd('WtrDisable')
+    eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_enabled()]]), false)
+    eq(child.lua_get([[require('websocket-text-relay.wtr-commands').get_role()]]), 'disabled')
+    eq(child.lua_get([[require('websocket-text-relay.wtr-commands').get_port()]]), vim.NIL)
+    eq(child.lua_get('_G._test_notifications[2]'), 'WTR disabled')
+  end)
+
+  pcall(function()
+    child.lua([[
+      if _G._busy_tcp and not _G._busy_tcp:is_closing() then
+        _G._busy_tcp:close()
+      end
+      _G._busy_tcp = nil
+    ]])
+  end)
+
+  if not ok then
+    error(err, 0)
+  end
 end
 
 T['WtrToggle enables, respects 1000ms monotonic guard, disables after guard, and re-enables'] = function()
@@ -136,6 +186,7 @@ T['WtrReload unloads modules, re-registers commands, and notifies'] = function()
       return _G._test_now
     end
     require('websocket-text-relay.wtr-commands')._marker = true
+    require('websocket-text-relay.relay-manager')._marker = true
     require('websocket-text-relay.editor-relay')._marker = true
     require('websocket-text-relay.websocket.http-server')._marker = true
     require('websocket-text-relay.websocket.server-thread')._marker = true
@@ -146,6 +197,7 @@ T['WtrReload unloads modules, re-registers commands, and notifies'] = function()
   child.cmd('WtrReload')
 
   eq(child.lua_get([[require('websocket-text-relay.wtr-commands')._marker == nil]]), true)
+  eq(child.lua_get([[require('websocket-text-relay.relay-manager')._marker == nil]]), true)
   eq(child.lua_get([[require('websocket-text-relay.editor-relay')._marker == nil]]), true)
   eq(child.lua_get([[require('websocket-text-relay.websocket.http-server')._marker == nil]]), true)
   eq(child.lua_get([[require('websocket-text-relay.websocket.server-thread')._marker == nil]]), true)
