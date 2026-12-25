@@ -159,7 +159,7 @@ local function get_child_state(entry)
   local raw = entry.child.lua_get([[(function()
     local cmds = require('websocket-text-relay.wtr-commands')
     local st = require('websocket-text-relay.websocket.server-thread')
-    local er = require('websocket-text-relay.editor-relay')
+    local er = require('websocket-text-relay.editor.editor-relay')
     return {
       enabled = cmds.is_enabled(),
       server = cmds.is_server(),

@@ -8,8 +8,8 @@ local orig_now = vim.uv.now
 local orig_random = vim.uv.random
 local orig_schedule = vim.schedule
 local orig_server_thread = package.loaded['websocket-text-relay.websocket.server-thread']
-local orig_editor_relay = package.loaded['websocket-text-relay.editor-relay']
-local orig_relay_manager = package.loaded['websocket-text-relay.relay-manager']
+local orig_editor_relay = package.loaded['websocket-text-relay.editor.editor-relay']
+local orig_relay_manager = package.loaded['websocket-text-relay.editor.relay-manager']
 
 ---@class RelayMockStartResult
 ---@field port? integer
@@ -18,7 +18,7 @@ local orig_relay_manager = package.loaded['websocket-text-relay.relay-manager']
 
 ---@param opts? { jitter?: integer, auto_flush_schedule?: boolean, on_schedule?: fun(fn: fun()) }
 local function create_harness(opts)
-  local active = package.loaded['websocket-text-relay.relay-manager']
+  local active = package.loaded['websocket-text-relay.editor.relay-manager']
   if active ~= orig_relay_manager and type(active) == 'table' and type(active.disable) == 'function' then
     pcall(active.disable)
   end
@@ -101,7 +101,7 @@ local function create_harness(opts)
     end,
   }
 
-  package.loaded['websocket-text-relay.editor-relay'] = {
+  package.loaded['websocket-text-relay.editor.editor-relay'] = {
     start = function(start_opts)
       calls[#calls + 1] = 'editor.start'
       editor_running = true
@@ -119,8 +119,8 @@ local function create_harness(opts)
     end,
   }
 
-  package.loaded['websocket-text-relay.relay-manager'] = nil
-  local manager = require('websocket-text-relay.relay-manager')
+  package.loaded['websocket-text-relay.editor.relay-manager'] = nil
+  local manager = require('websocket-text-relay.editor.relay-manager')
 
   return {
     clock = clock,
@@ -199,7 +199,7 @@ end
 local T = MiniTest.new_set({
   hooks = {
     post_case = function()
-      local active = package.loaded['websocket-text-relay.relay-manager']
+      local active = package.loaded['websocket-text-relay.editor.relay-manager']
       if active ~= orig_relay_manager and type(active) == 'table' and type(active.disable) == 'function' then
         pcall(active.disable)
       end
@@ -208,8 +208,8 @@ local T = MiniTest.new_set({
       vim.uv.random = orig_random
       vim.schedule = orig_schedule
       package.loaded['websocket-text-relay.websocket.server-thread'] = orig_server_thread
-      package.loaded['websocket-text-relay.editor-relay'] = orig_editor_relay
-      package.loaded['websocket-text-relay.relay-manager'] = orig_relay_manager
+      package.loaded['websocket-text-relay.editor.editor-relay'] = orig_editor_relay
+      package.loaded['websocket-text-relay.editor.relay-manager'] = orig_relay_manager
     end,
   },
 })

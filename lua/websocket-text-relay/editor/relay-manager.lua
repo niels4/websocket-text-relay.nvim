@@ -1,4 +1,4 @@
-local editor_relay = require('websocket-text-relay.editor-relay')
+local editor_relay = require('websocket-text-relay.editor.editor-relay')
 local server_thread = require('websocket-text-relay.websocket.server-thread')
 
 ---@alias WtrRelayRole 'disabled'|'server'|'client'|'reconnecting'

@@ -678,7 +678,7 @@ T['syncs waiting browser immediately when editor connects after WATCH_FILE'] = f
 
   child.lua(string.format(
     [[
-    require('websocket-text-relay.editor-relay').start({
+    require('websocket-text-relay.editor.editor-relay').start({
       host = '127.0.0.1',
       port = %d,
       updates_per_second = 30,
@@ -1046,7 +1046,7 @@ T['handles rapid WtrEnable/WtrDisable mid-connect cleanly'] = function()
     vim.cmd('WtrEnable')
     vim.cmd('WtrDisable')
     local immediate_enabled = require('websocket-text-relay.wtr-commands').is_enabled()
-    local immediate_relay = require('websocket-text-relay.editor-relay').is_running()
+    local immediate_relay = require('websocket-text-relay.editor.editor-relay').is_running()
     local immediate_autocmds = #vim.api.nvim_get_autocmds({ group = 'WebsocketTextRelayEditor' })
     vim.wait(60, function()
       return false
@@ -1057,7 +1057,7 @@ T['handles rapid WtrEnable/WtrDisable mid-connect cleanly'] = function()
       relay_running = immediate_relay,
       autocmds = immediate_autocmds,
       after_enabled = require('websocket-text-relay.wtr-commands').is_enabled(),
-      after_relay = require('websocket-text-relay.editor-relay').is_running(),
+      after_relay = require('websocket-text-relay.editor.editor-relay').is_running(),
     }
   end)()]])
 

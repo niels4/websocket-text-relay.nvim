@@ -1,5 +1,5 @@
 local options = require('websocket-text-relay.options')
-local relay_manager = require('websocket-text-relay.relay-manager')
+local relay_manager = require('websocket-text-relay.editor.relay-manager')
 local M = {}
 
 local TOGGLE_GUARD_MS = 1000

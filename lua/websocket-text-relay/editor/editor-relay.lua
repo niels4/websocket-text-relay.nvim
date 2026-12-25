@@ -1,7 +1,7 @@
 local client_codec = require('websocket-text-relay.websocket.client-codec')
 local path_match = require('websocket-text-relay.websocket.path-match')
-local util = require('websocket-text-relay.util')
-local ws_client = require('websocket-text-relay.websocket.ws-client')
+local util = require('websocket-text-relay.editor.util')
+local ws_client = require('websocket-text-relay.editor.ws-client')
 
 ---@class WtrEditorRelayStartOpts
 ---@field host string

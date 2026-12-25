@@ -1,6 +1,6 @@
 local MiniTest = require('mini.test')
 local fake_clock = require('tests.helpers.fake-clock')
-local util = require('websocket-text-relay.util')
+local util = require('websocket-text-relay.editor.util')
 
 local eq = MiniTest.expect.equality
 

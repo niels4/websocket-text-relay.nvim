@@ -1,6 +1,6 @@
 local buffer = require('string.buffer')
 local MiniTest = require('mini.test')
-local ws_client = require('websocket-text-relay.websocket.ws-client')
+local ws_client = require('websocket-text-relay.editor.ws-client')
 local initial_is_open = ws_client.is_open()
 local initial_state = ws_client.get_state()
 local initial_send_ok, initial_send_err = ws_client.send_binary('early')

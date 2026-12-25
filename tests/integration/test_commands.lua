@@ -186,22 +186,22 @@ T['WtrReload unloads modules, re-registers commands, and notifies'] = function()
       return _G._test_now
     end
     require('websocket-text-relay.wtr-commands')._marker = true
-    require('websocket-text-relay.relay-manager')._marker = true
-    require('websocket-text-relay.editor-relay')._marker = true
+    require('websocket-text-relay.editor.relay-manager')._marker = true
+    require('websocket-text-relay.editor.editor-relay')._marker = true
     require('websocket-text-relay.websocket.http-server')._marker = true
     require('websocket-text-relay.websocket.server-thread')._marker = true
-    require('websocket-text-relay.websocket.ws-client')._marker = true
+    require('websocket-text-relay.editor.ws-client')._marker = true
   ]])
 
   child.cmd('WtrToggle')
   child.cmd('WtrReload')
 
   eq(child.lua_get([[require('websocket-text-relay.wtr-commands')._marker == nil]]), true)
-  eq(child.lua_get([[require('websocket-text-relay.relay-manager')._marker == nil]]), true)
-  eq(child.lua_get([[require('websocket-text-relay.editor-relay')._marker == nil]]), true)
+  eq(child.lua_get([[require('websocket-text-relay.editor.relay-manager')._marker == nil]]), true)
+  eq(child.lua_get([[require('websocket-text-relay.editor.editor-relay')._marker == nil]]), true)
   eq(child.lua_get([[require('websocket-text-relay.websocket.http-server')._marker == nil]]), true)
   eq(child.lua_get([[require('websocket-text-relay.websocket.server-thread')._marker == nil]]), true)
-  eq(child.lua_get([[require('websocket-text-relay.websocket.ws-client')._marker == nil]]), true)
+  eq(child.lua_get([[require('websocket-text-relay.editor.ws-client')._marker == nil]]), true)
   eq(child.lua_get([[package.loaded['websocket-text-relay'] ~= nil]]), true)
   eq(child.lua_get('_G._test_notifications[#_G._test_notifications]'), 'WTR reloaded')
   eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_enabled()]]), true)
