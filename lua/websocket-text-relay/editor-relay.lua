@@ -24,8 +24,6 @@ local AUGROUP_NAME = 'WebsocketTextRelayEditor'
 local running = false
 local session_id = 0
 local throttle_ms = 33
----@type WtrWsClient?
-local client = nil
 ---@type string[]
 local watched_suffixes = {}
 local received_initial_watched_files = false
@@ -59,8 +57,7 @@ end
 
 ---@return boolean
 M.is_connected = function()
-  local active_client = client
-  return running and active_client ~= nil and active_client.is_open()
+  return running and ws_client.is_open()
 end
 
 ---@param buf integer
@@ -130,15 +127,14 @@ end
 ---@param raw_name string
 ---@param contents string
 local function send_relay_file(raw_name, contents)
-  local active_client = client
-  if not running or not active_client or not active_client.is_open() then
+  if not running or not ws_client.is_open() then
     return
   end
   local payload = client_codec.encode_relay_file(raw_name, contents)
   if not payload then
     return
   end
-  active_client.send_binary(payload)
+  ws_client.send_binary(payload)
 end
 
 ---@param buf integer
@@ -389,7 +385,7 @@ M.start = function(opts)
 
   setup_autocmds()
 
-  client = ws_client.connect({
+  ws_client.connect({
     host = opts.host,
     port = opts.port,
 
@@ -398,13 +394,9 @@ M.start = function(opts)
         return
       end
       received_initial_watched_files = false
-      local active_client = client
-      if not active_client then
-        return
-      end
       local init_payload = client_codec.encode_init(true, math.floor(vim.uv.os_getpid()), 'neovim')
       if init_payload then
-        active_client.send_binary(init_payload)
+        ws_client.send_binary(init_payload)
       end
       if opts.on_open ~= nil then
         opts.on_open()
@@ -423,7 +415,6 @@ M.start = function(opts)
         return
       end
       running = false
-      client = nil
       watched_suffixes = {}
       received_initial_watched_files = false
       vim.api.nvim_create_augroup(AUGROUP_NAME, { clear = true })
@@ -442,11 +433,7 @@ M.stop = function()
   watched_suffixes = {}
   received_initial_watched_files = false
   deactivate_all_buffers()
-  local active_client = client
-  client = nil
-  if active_client then
-    active_client.close()
-  end
+  ws_client.close()
 end
 
 return M

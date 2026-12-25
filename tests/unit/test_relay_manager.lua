@@ -1,37 +1,28 @@
 local MiniTest = require('mini.test')
 local fake_clock = require('tests.helpers.fake-clock')
-local relay_manager = require('websocket-text-relay.relay-manager')
 
 local eq = MiniTest.expect.equality
+
+local orig_new_timer = vim.uv.new_timer
+local orig_now = vim.uv.now
+local orig_random = vim.uv.random
+local orig_schedule = vim.schedule
+local orig_server_thread = package.loaded['websocket-text-relay.websocket.server-thread']
+local orig_editor_relay = package.loaded['websocket-text-relay.editor-relay']
+local orig_relay_manager = package.loaded['websocket-text-relay.relay-manager']
 
 ---@class RelayMockStartResult
 ---@field port? integer
 ---@field err? string
 ---@field err_code? string
 
----@class RelayMockHarness
----@field clock FakeClock
----@field manager WtrRelayManager
----@field server_starts WtrOptions[]
----@field editor_starts WtrEditorRelayStartOpts[]
----@field calls string[]
----@field scheduled_count fun(): integer
----@field flush_schedule fun()
----@field set_server_running fun(v: boolean)
----@field set_editor_running fun(v: boolean)
----@field queue_server_result fun(res: RelayMockStartResult)
----@field set_default_server_result fun(res: RelayMockStartResult)
----@field set_on_server_start fun(fn?: fun(opts: WtrOptions))
----@field set_on_editor_start fun(fn?: fun(opts: WtrEditorRelayStartOpts))
----@field last_editor_opts fun(): WtrEditorRelayStartOpts
----@field active_timer_count fun(): integer
----@field all_timers_closed fun(): boolean
----@field set_jitter fun(v: integer)
----@field timer_closed_before_schedule fun(): boolean[]
-
 ---@param opts? { jitter?: integer, auto_flush_schedule?: boolean, on_schedule?: fun(fn: fun()) }
----@return RelayMockHarness
 local function create_harness(opts)
+  local active = package.loaded['websocket-text-relay.relay-manager']
+  if active ~= orig_relay_manager and type(active) == 'table' and type(active.disable) == 'function' then
+    pcall(active.disable)
+  end
+
   local cfg = opts or {}
   local clock = fake_clock.create_fake_clock()
   local jitter = cfg.jitter or 0
@@ -66,67 +57,70 @@ local function create_harness(opts)
     end
   end
 
-  local manager = relay_manager.create({
-    new_timer = clock.new_timer,
-    now = function()
-      return clock.now
-    end,
-    random_int = function(min, _max)
-      return min + jitter
-    end,
-    schedule = function(fn)
-      local latest_timer = clock.timers[#clock.timers]
-      if latest_timer ~= nil then
-        timer_closed_on_schedule[#timer_closed_on_schedule + 1] = latest_timer.closed
+  vim.uv.new_timer = clock.new_timer
+  vim.uv.now = function()
+    return clock.now
+  end
+  vim.uv.random = function(_len)
+    return string.char(0, jitter), nil, nil
+  end
+  vim.schedule = function(fn)
+    local latest_timer = clock.timers[#clock.timers]
+    if latest_timer ~= nil then
+      timer_closed_on_schedule[#timer_closed_on_schedule + 1] = latest_timer.closed
+    end
+    if cfg.on_schedule ~= nil then
+      cfg.on_schedule(fn)
+    end
+    scheduled[#scheduled + 1] = fn
+    if auto_flush then
+      flush_schedule()
+    end
+  end
+
+  package.loaded['websocket-text-relay.websocket.server-thread'] = {
+    start = function(start_opts)
+      calls[#calls + 1] = 'server.start'
+      server_starts[#server_starts + 1] = vim.deepcopy(start_opts)
+      if on_server_start ~= nil then
+        on_server_start(start_opts)
       end
-      if cfg.on_schedule ~= nil then
-        cfg.on_schedule(fn)
+      local res = table.remove(server_queue, 1) or default_server_result
+      if res.port ~= nil then
+        server_running = true
+        return res.port, nil, nil
       end
-      scheduled[#scheduled + 1] = fn
-      if auto_flush then
-        flush_schedule()
+      return nil, res.err, res.err_code
+    end,
+    stop = function()
+      calls[#calls + 1] = 'server.stop'
+      server_running = false
+    end,
+    is_running = function()
+      return server_running
+    end,
+  }
+
+  package.loaded['websocket-text-relay.editor-relay'] = {
+    start = function(start_opts)
+      calls[#calls + 1] = 'editor.start'
+      editor_running = true
+      editor_starts[#editor_starts + 1] = start_opts
+      if on_editor_start ~= nil then
+        on_editor_start(start_opts)
       end
     end,
-    server_thread = {
-      start = function(start_opts)
-        calls[#calls + 1] = 'server.start'
-        server_starts[#server_starts + 1] = vim.deepcopy(start_opts)
-        if on_server_start ~= nil then
-          on_server_start(start_opts)
-        end
-        local res = table.remove(server_queue, 1) or default_server_result
-        if res.port ~= nil then
-          server_running = true
-          return res.port, nil, nil
-        end
-        return nil, res.err, res.err_code
-      end,
-      stop = function()
-        calls[#calls + 1] = 'server.stop'
-        server_running = false
-      end,
-      is_running = function()
-        return server_running
-      end,
-    },
-    editor_relay = {
-      start = function(start_opts)
-        calls[#calls + 1] = 'editor.start'
-        editor_running = true
-        editor_starts[#editor_starts + 1] = start_opts
-        if on_editor_start ~= nil then
-          on_editor_start(start_opts)
-        end
-      end,
-      stop = function()
-        calls[#calls + 1] = 'editor.stop'
-        editor_running = false
-      end,
-      is_running = function()
-        return editor_running
-      end,
-    },
-  })
+    stop = function()
+      calls[#calls + 1] = 'editor.stop'
+      editor_running = false
+    end,
+    is_running = function()
+      return editor_running
+    end,
+  }
+
+  package.loaded['websocket-text-relay.relay-manager'] = nil
+  local manager = require('websocket-text-relay.relay-manager')
 
   return {
     clock = clock,
@@ -202,7 +196,23 @@ local function make_opts(overrides)
   }
 end
 
-local T = MiniTest.new_set()
+local T = MiniTest.new_set({
+  hooks = {
+    post_case = function()
+      local active = package.loaded['websocket-text-relay.relay-manager']
+      if active ~= orig_relay_manager and type(active) == 'table' and type(active.disable) == 'function' then
+        pcall(active.disable)
+      end
+      vim.uv.new_timer = orig_new_timer
+      vim.uv.now = orig_now
+      vim.uv.random = orig_random
+      vim.schedule = orig_schedule
+      package.loaded['websocket-text-relay.websocket.server-thread'] = orig_server_thread
+      package.loaded['websocket-text-relay.editor-relay'] = orig_editor_relay
+      package.loaded['websocket-text-relay.relay-manager'] = orig_relay_manager
+    end,
+  },
+})
 
 T['enable server win sets server role, connects editor on bound port, and is idempotent'] = function()
   local h = create_harness()
@@ -285,7 +295,7 @@ T['established client disconnect elects immediately and promotes to server'] = f
   assert(first_editor.on_close ~= nil)
 
   first_editor.on_open()
-  h.clock.advance(relay_manager.MIN_STABLE_OPEN_MS)
+  h.clock.advance(h.manager.MIN_STABLE_OPEN_MS)
 
   h.queue_server_result({ port = 39300 })
   first_editor.on_close(1006, 'closed')
@@ -383,7 +393,7 @@ T['election race keeps reconnecting until on_open and follows full backoff ladde
     eq(h.all_timers_closed(), true)
   end
 
-  -- Timer must have been closed before deps.schedule executed.
+  -- Timer must have been closed before vim.schedule executed.
   local closed_flags = h.timer_closed_before_schedule()
   eq(#closed_flags, #expected_steps)
   for i = 1, #closed_flags do
@@ -398,7 +408,7 @@ T['election race keeps reconnecting until on_open and follows full backoff ladde
   eq(h.manager.get_port(), 39500)
 
   -- Stable open resets backoff so next disconnect wins immediately and resets to server.
-  h.clock.advance(relay_manager.MIN_STABLE_OPEN_MS)
+  h.clock.advance(h.manager.MIN_STABLE_OPEN_MS)
   assert(reconnected_ed.on_close ~= nil)
   h.queue_server_result({ port = 39500 })
   reconnected_ed.on_close(1006, 'host stopped')

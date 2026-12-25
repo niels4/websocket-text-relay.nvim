@@ -1,6 +1,9 @@
 local buffer = require('string.buffer')
 local MiniTest = require('mini.test')
 local ws_client = require('websocket-text-relay.websocket.ws-client')
+local initial_is_open = ws_client.is_open()
+local initial_state = ws_client.get_state()
+local initial_send_ok, initial_send_err = ws_client.send_binary('early')
 local ws_hashing = require('websocket-text-relay.websocket.ws-hashing')
 local ws_frame = require('websocket-text-relay.websocket.ws-frame')
 local ws_server = require('websocket-text-relay.websocket.ws-server')
@@ -14,15 +17,6 @@ local OPCODE = ws_frame.OPCODE
 
 ---@type WtrMockServer[]
 local active_mock_servers = {}
----@type WtrWsClient[]
-local active_clients = {}
-
----@param client WtrWsClient
----@return WtrWsClient
-local function track_client(client)
-  active_clients[#active_clients + 1] = client
-  return client
-end
 
 ---@param on_conn fun(sock: uv.uv_tcp_t)
 ---@return WtrMockServer
@@ -201,10 +195,7 @@ end
 local T = MiniTest.new_set({
   hooks = {
     post_case = function()
-      for _, c in ipairs(active_clients) do
-        c.close()
-      end
-      active_clients = {}
+      ws_client.close()
       for _, srv in ipairs(active_mock_servers) do
         srv.close()
       end
@@ -217,7 +208,16 @@ local T = MiniTest.new_set({
   },
 })
 
+T['starts in closed state before first connect'] = function()
+  eq(initial_is_open, false)
+  eq(initial_state, 'closed')
+  eq(initial_send_ok, false)
+  eq(initial_send_err ~= nil, true)
+end
+
 T['exports constants and normalizes bind hosts and Host headers'] = function()
+  eq(ws_client.is_open(), false)
+  eq(ws_client.get_state(), 'closed')
   eq(ws_client.MAX_HTTP_HEADER_BYTES, 8192)
   eq(ws_client.MAX_WRITE_QUEUE_BYTES, 8 * 1024 * 1024)
 
@@ -348,7 +348,7 @@ T['connects to live ws_server, echoes binary and >64 KiB scatter-gather frames w
     local closed = false
 
     -- Pass host = '0.0.0.0' to verify bind-to-connect normalization hits 127.0.0.1.
-    local client = track_client(ws_client.connect({
+    ws_client.connect({
       host = '0.0.0.0',
       port = port,
       on_open = function()
@@ -363,10 +363,10 @@ T['connects to live ws_server, echoes binary and >64 KiB scatter-gather frames w
       on_close = function()
         closed = true
       end,
-    }))
+    })
 
     -- send_binary before open fails cleanly
-    local pre_ok, pre_err = client.send_binary('early')
+    local pre_ok, pre_err = ws_client.send_binary('early')
     eq(pre_ok, false)
     eq(pre_err ~= nil, true)
 
@@ -374,11 +374,11 @@ T['connects to live ws_server, echoes binary and >64 KiB scatter-gather frames w
       return opened
     end, 10)
     eq(opened, true)
-    eq(client.is_open(), true)
-    eq(client.get_state(), 'open')
+    eq(ws_client.is_open(), true)
+    eq(ws_client.get_state(), 'open')
 
     -- Small binary echo request (0xFC -> 0xFD)
-    local sent_small, err_small = client.send_binary(string.char(0xFC) .. 'hello\0world')
+    local sent_small, err_small = ws_client.send_binary(string.char(0xFC) .. 'hello\0world')
     eq(sent_small, true)
     eq(err_small, nil)
 
@@ -390,7 +390,7 @@ T['connects to live ws_server, echoes binary and >64 KiB scatter-gather frames w
     -- Large >64 KiB scatter-gather frame
     local big_body = string.rep('0123456789abcdef', 5000)
     eq(#big_body, 80000)
-    local sent_big, err_big = client.send_binary({ string.char(0xFC), big_body })
+    local sent_big, err_big = ws_client.send_binary({ string.char(0xFC), big_body })
     eq(sent_big, true)
     eq(err_big, nil)
 
@@ -400,10 +400,10 @@ T['connects to live ws_server, echoes binary and >64 KiB scatter-gather frames w
     eq(messages[2], string.char(0xFD) .. big_body)
 
     -- Oversized frame (> MAX_FRAME_BYTES) rejected cleanly without closing connection
-    local oversized_ok, oversized_err = client.send_binary({ string.rep('a', ws_frame.MAX_FRAME_BYTES + 1) })
+    local oversized_ok, oversized_err = ws_client.send_binary({ string.rep('a', ws_frame.MAX_FRAME_BYTES + 1) })
     eq(oversized_ok, false)
     eq(oversized_err ~= nil, true)
-    eq(client.is_open(), true)
+    eq(ws_client.is_open(), true)
 
     eq(#errors, 0)
     eq(closed, false)
@@ -431,7 +431,7 @@ T['sends no Origin header, handles split handshake response, and drains pipeline
   ---@type string[]
   local events = {}
   local received = ''
-  track_client(ws_client.connect({
+  ws_client.connect({
     host = '127.0.0.1',
     port = srv.port,
     on_open = function()
@@ -441,7 +441,7 @@ T['sends no Origin header, handles split handshake response, and drains pipeline
       events[#events + 1] = 'message'
       received = payload
     end,
-  }))
+  })
 
   vim.wait(1000, function()
     return #events >= 2
@@ -480,7 +480,7 @@ T['rejects oversized >8192B handshake headers and unsolicited extension/protocol
     local got_err = nil
     local closed = false
 
-    local client = track_client(ws_client.connect({
+    ws_client.connect({
       host = '127.0.0.1',
       port = srv.port,
       on_open = function()
@@ -492,14 +492,14 @@ T['rejects oversized >8192B handshake headers and unsolicited extension/protocol
       on_close = function()
         closed = true
       end,
-    }))
+    })
 
     vim.wait(1000, function()
       return closed
     end, 10)
     eq(opened, false)
     eq(closed, true)
-    eq(client.get_state(), 'closed')
+    eq(ws_client.get_state(), 'closed')
     eq(got_err ~= nil and got_err:find(tc.needle, 1, true) ~= nil, true)
   end
 end
@@ -524,7 +524,7 @@ T['delivers [BinaryFrame][CloseFrame 1000] in FIFO order and echoes masked Close
   ---@type integer?
   local close_code = nil
 
-  track_client(ws_client.connect({
+  ws_client.connect({
     host = '127.0.0.1',
     port = srv.port,
     on_open = function()
@@ -537,7 +537,7 @@ T['delivers [BinaryFrame][CloseFrame 1000] in FIFO order and echoes masked Close
       close_code = code
       events[#events + 1] = 'close:' .. tostring(code)
     end,
-  }))
+  })
 
   vim.wait(1000, function()
     return close_code ~= nil and server_got_close_code ~= nil
@@ -560,10 +560,10 @@ T['auto-replies to server PING with masked PONG carrying the same payload'] = fu
     sock:write(ws_frame.encode_frame(OPCODE.PING, 'hb-123'))
   end)
 
-  track_client(ws_client.connect({
+  ws_client.connect({
     host = '127.0.0.1',
     port = srv.port,
-  }))
+  })
 
   vim.wait(1000, function()
     return pong_frame ~= nil
@@ -609,7 +609,7 @@ T['rejects masked server frame with masked Close 1002 and text frame with masked
     ---@type integer?
     local client_close_code = nil
 
-    track_client(ws_client.connect({
+    ws_client.connect({
       host = '127.0.0.1',
       port = srv.port,
       on_error = function()
@@ -619,7 +619,7 @@ T['rejects masked server frame with masked Close 1002 and text frame with masked
         client_close_code = code
         events[#events + 1] = 'close'
       end,
-    }))
+    })
 
     vim.wait(1000, function()
       return client_close_code ~= nil and server_close_code ~= nil
@@ -640,7 +640,7 @@ T['times out handshake against silent TCP listener'] = function()
   local got_err = nil
   local closed = false
 
-  local client = track_client(ws_client.connect({
+  ws_client.connect({
     host = '127.0.0.1',
     port = srv.port,
     handshake_timeout_ms = 60,
@@ -650,13 +650,13 @@ T['times out handshake against silent TCP listener'] = function()
     on_close = function()
       closed = true
     end,
-  }))
+  })
 
   vim.wait(1000, function()
     return closed
   end, 10)
   eq(closed, true)
-  eq(client.get_state(), 'closed')
+  eq(ws_client.get_state(), 'closed')
   eq(got_err ~= nil and got_err:find('timed out', 1, true) ~= nil, true)
 end
 
@@ -665,7 +665,7 @@ T['reports on_error then on_close on connection refused and invalid host pcall f
   local unused_port = get_unused_port()
   ---@type string[]
   local refused_events = {}
-  local refused_client = track_client(ws_client.connect({
+  ws_client.connect({
     host = '127.0.0.1',
     port = unused_port,
     on_error = function()
@@ -674,18 +674,18 @@ T['reports on_error then on_close on connection refused and invalid host pcall f
     on_close = function()
       refused_events[#refused_events + 1] = 'close'
     end,
-  }))
+  })
 
   vim.wait(1000, function()
     return #refused_events >= 2
   end, 10)
   eq(refused_events, { 'error', 'close' })
-  eq(refused_client.get_state(), 'closed')
+  eq(ws_client.get_state(), 'closed')
 
   -- Invalid host (pcall-wrapped tcp:connect)
   ---@type string[]
   local invalid_events = {}
-  local ok, invalid_client = pcall(ws_client.connect, {
+  local ok = pcall(ws_client.connect, {
     host = 'not-an-ip-address',
     port = 12345,
     on_error = function()
@@ -696,14 +696,12 @@ T['reports on_error then on_close on connection refused and invalid host pcall f
     end,
   })
   eq(ok, true)
-  ---@cast invalid_client WtrWsClient
-  track_client(invalid_client)
 
   vim.wait(1000, function()
     return #invalid_events >= 2
   end, 10)
   eq(invalid_events, { 'error', 'close' })
-  eq(invalid_client.get_state(), 'closed')
+  eq(ws_client.get_state(), 'closed')
 end
 
 T['disconnect() suppresses stale scheduled on_message callbacks while still firing on_close'] = function()
@@ -723,19 +721,15 @@ T['disconnect() suppresses stale scheduled on_message callbacks while still firi
   local close_code = nil
   local closed = false
 
-  ---@type WtrWsClient?
-  local client = nil
   -- The leftover binary frame is queued immediately after on_open in the same FIFO drain.
   -- Calling disconnect() inside on_open must suppress that already-scheduled on_message
   -- while still allowing on_close(1000) to fire.
-  client = track_client(ws_client.connect({
+  ws_client.connect({
     host = '127.0.0.1',
     port = srv.port,
     on_open = function()
       opened = true
-      if client then
-        client.disconnect(1000)
-      end
+      ws_client.disconnect(1000)
     end,
     on_message = function()
       msg_count = msg_count + 1
@@ -744,7 +738,7 @@ T['disconnect() suppresses stale scheduled on_message callbacks while still firi
       close_code = code
       closed = true
     end,
-  }))
+  })
 
   vim.wait(1000, function()
     return closed
@@ -753,14 +747,14 @@ T['disconnect() suppresses stale scheduled on_message callbacks while still firi
   eq(closed, true)
   eq(close_code, 1000)
   eq(msg_count, 0)
-  eq(client.get_state(), 'closed')
+  eq(ws_client.get_state(), 'closed')
 end
 
 T['close() aborts immediately mid-connect, mid-handshake, and mid-closing'] = function()
   -- 1. Mid-connect
   local unused_port = get_unused_port()
   local c1_events = 0
-  local c1 = track_client(ws_client.connect({
+  ws_client.connect({
     host = '127.0.0.1',
     port = unused_port,
     on_open = function()
@@ -772,10 +766,10 @@ T['close() aborts immediately mid-connect, mid-handshake, and mid-closing'] = fu
     on_close = function()
       c1_events = c1_events + 1
     end,
-  }))
-  c1.close()
-  c1.close()
-  eq(c1.get_state(), 'closed')
+  })
+  ws_client.close()
+  ws_client.close()
+  eq(ws_client.get_state(), 'closed')
 
   -- 2. Mid-handshake (silent server)
   local hs_connected = false
@@ -783,7 +777,7 @@ T['close() aborts immediately mid-connect, mid-handshake, and mid-closing'] = fu
     hs_connected = true
   end)
   local c2_events = 0
-  local c2 = track_client(ws_client.connect({
+  ws_client.connect({
     host = '127.0.0.1',
     port = hs_srv.port,
     handshake_timeout_ms = 500,
@@ -796,13 +790,13 @@ T['close() aborts immediately mid-connect, mid-handshake, and mid-closing'] = fu
     on_close = function()
       c2_events = c2_events + 1
     end,
-  }))
+  })
   vim.wait(1000, function()
-    return hs_connected and c2.get_state() == 'handshaking'
+    return hs_connected and ws_client.get_state() == 'handshaking'
   end, 5)
-  eq(c2.get_state(), 'handshaking')
-  c2.close()
-  eq(c2.get_state(), 'closed')
+  eq(ws_client.get_state(), 'handshaking')
+  ws_client.close()
+  eq(ws_client.get_state(), 'closed')
 
   -- 3. Mid-closing (server never echoes Close; close() must cancel close_timer immediately)
   local cl_srv = start_mock_ws_server(function()
@@ -810,7 +804,7 @@ T['close() aborts immediately mid-connect, mid-handshake, and mid-closing'] = fu
   end)
   local c3_opened = false
   local c3_close_count = 0
-  local c3 = track_client(ws_client.connect({
+  ws_client.connect({
     host = '127.0.0.1',
     port = cl_srv.port,
     close_timeout_ms = 5000,
@@ -820,16 +814,16 @@ T['close() aborts immediately mid-connect, mid-handshake, and mid-closing'] = fu
     on_close = function()
       c3_close_count = c3_close_count + 1
     end,
-  }))
+  })
   vim.wait(1000, function()
     return c3_opened
   end, 10)
   eq(c3_opened, true)
-  c3.disconnect(1000)
-  eq(c3.get_state(), 'closing')
-  c3.close()
-  c3.close()
-  eq(c3.get_state(), 'closed')
+  ws_client.disconnect(1000)
+  eq(ws_client.get_state(), 'closing')
+  ws_client.close()
+  ws_client.close()
+  eq(ws_client.get_state(), 'closed')
 
   vim.wait(120, function()
     return false
@@ -837,6 +831,148 @@ T['close() aborts immediately mid-connect, mid-handshake, and mid-closing'] = fu
   eq(c1_events, 0)
   eq(c2_events, 0)
   eq(c3_close_count, 0)
+end
+
+T['connect() supersedes an active session without delivering stale callbacks'] = function()
+  ---@type uv.uv_tcp_t?
+  local srv1_sock = nil
+  local srv1 = start_mock_ws_server(function(sock)
+    srv1_sock = sock
+  end)
+  local srv2 = start_mock_ws_server(function(sock)
+    sock:write(ws_frame.encode_frame(OPCODE.BINARY, 'from-s2'))
+  end)
+
+  local s1_opened = false
+  local s1_stale_events = 0
+  ws_client.connect({
+    host = '127.0.0.1',
+    port = srv1.port,
+    on_open = function()
+      s1_opened = true
+    end,
+    on_message = function()
+      s1_stale_events = s1_stale_events + 1
+    end,
+    on_error = function()
+      s1_stale_events = s1_stale_events + 1
+    end,
+    on_close = function()
+      s1_stale_events = s1_stale_events + 1
+    end,
+  })
+
+  vim.wait(1000, function()
+    return s1_opened and srv1_sock ~= nil
+  end, 10)
+  eq(s1_opened, true)
+  eq(ws_client.is_open(), true)
+
+  local s2_opened = false
+  ---@type string[]
+  local s2_messages = {}
+  ---@type string[]
+  local s2_errors = {}
+  local s2_closed = false
+
+  ws_client.connect({
+    host = '127.0.0.1',
+    port = srv2.port,
+    on_open = function()
+      s2_opened = true
+    end,
+    on_message = function(payload)
+      s2_messages[#s2_messages + 1] = payload
+    end,
+    on_error = function(err_msg)
+      s2_errors[#s2_errors + 1] = err_msg
+    end,
+    on_close = function()
+      s2_closed = true
+    end,
+  })
+
+  -- Attempt to trigger late callbacks on the superseded peer socket.
+  if srv1_sock and not srv1_sock:is_closing() then
+    srv1_sock:write(ws_frame.encode_frame(OPCODE.BINARY, 'stale-from-s1') .. ws_frame.encode_close_frame(1000))
+  end
+
+  vim.wait(1000, function()
+    return s2_opened and #s2_messages >= 1
+  end, 10)
+  vim.wait(80, function()
+    return false
+  end, 10)
+
+  eq(s1_stale_events, 0)
+  eq(s2_opened, true)
+  eq(s2_messages, { 'from-s2' })
+  eq(#s2_errors, 0)
+  eq(s2_closed, false)
+  eq(ws_client.is_open(), true)
+  eq(ws_client.get_state(), 'open')
+end
+
+T['supports synchronous re-entrant connect() inside on_close'] = function()
+  local srv1 = start_mock_ws_server(function(sock)
+    sock:write(ws_frame.encode_close_frame(1000, 'bye'))
+  end)
+  local srv2 = start_mock_ws_server(function(sock)
+    sock:write(ws_frame.encode_frame(OPCODE.BINARY, 'reconnected'))
+  end)
+
+  local s1_close_count = 0
+  ---@type integer?
+  local s1_close_code = nil
+  local s2_opened = false
+  ---@type string[]
+  local s2_messages = {}
+  ---@type string[]
+  local s2_errors = {}
+  local s2_closed = false
+
+  ws_client.connect({
+    host = '127.0.0.1',
+    port = srv1.port,
+    on_close = function(code)
+      s1_close_count = s1_close_count + 1
+      s1_close_code = code
+      eq(ws_client.is_open(), false)
+      eq(ws_client.get_state(), 'closed')
+      ws_client.connect({
+        host = '127.0.0.1',
+        port = srv2.port,
+        on_open = function()
+          s2_opened = true
+        end,
+        on_message = function(payload)
+          s2_messages[#s2_messages + 1] = payload
+        end,
+        on_error = function(err_msg)
+          s2_errors[#s2_errors + 1] = err_msg
+        end,
+        on_close = function()
+          s2_closed = true
+        end,
+      })
+    end,
+  })
+
+  vim.wait(1000, function()
+    return s2_opened and #s2_messages >= 1
+  end, 10)
+  vim.wait(50, function()
+    return false
+  end, 10)
+
+  eq(s1_close_count, 1)
+  eq(s1_close_code, 1000)
+  eq(s2_opened, true)
+  eq(s2_messages, { 'reconnected' })
+  eq(#s2_errors, 0)
+  eq(s2_closed, false)
+  eq(ws_client.is_open(), true)
+  eq(ws_client.get_state(), 'open')
 end
 
 return T
