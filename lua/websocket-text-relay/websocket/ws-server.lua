@@ -1,6 +1,6 @@
 local buffer = require('string.buffer')
 local http_server = require('websocket-text-relay.websocket.http-server')
-local ws_api = require('websocket-text-relay.websocket.ws-api')
+local ws_api = require('websocket-text-relay.websocket.api.ws-api')
 local ws_frame = require('websocket-text-relay.websocket.ws-frame')
 
 local INITIAL_RX_BUF_BYTES = 65536

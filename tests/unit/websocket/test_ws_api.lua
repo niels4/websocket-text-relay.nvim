@@ -2,7 +2,7 @@ local bit = require('bit')
 local MiniTest = require('mini.test')
 local message_encoder = require('websocket-text-relay.websocket.message-encoder')
 local state = require('websocket-text-relay.websocket.state')
-local ws_api = require('websocket-text-relay.websocket.ws-api')
+local ws_api = require('websocket-text-relay.websocket.api.ws-api')
 
 local eq = MiniTest.expect.equality
 local CODES = message_encoder.RESPONSE_API_CODES

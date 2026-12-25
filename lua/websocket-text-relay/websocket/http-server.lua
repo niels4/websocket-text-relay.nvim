@@ -1,4 +1,4 @@
-local http_api = require('websocket-text-relay.websocket.http-api')
+local http_api = require('websocket-text-relay.websocket.api.http-api')
 local ws_hashing = require('websocket-text-relay.websocket.ws-hashing')
 
 local MAX_HTTP_HEADER_BYTES = 8192
