@@ -157,14 +157,14 @@ end
 ---@return MiChildState
 local function get_child_state(entry)
   local raw = entry.child.lua_get([[(function()
-    local cmds = require('websocket-text-relay.wtr-commands')
+    local rm = require('websocket-text-relay.editor.relay-manager')
     local st = require('websocket-text-relay.websocket.server-thread')
     local er = require('websocket-text-relay.editor.editor-relay')
     return {
-      enabled = cmds.is_enabled(),
-      server = cmds.is_server(),
-      role = cmds.get_role(),
-      port = cmds.get_port(),
+      enabled = rm.is_enabled(),
+      server = rm.is_server(),
+      role = rm.get_role(),
+      port = rm.get_port(),
       thread_running = st.is_running(),
       editor_connected = er.is_connected(),
     }

@@ -399,7 +399,7 @@ end
 ---Read the currently bound server port from child Neovim.
 ---@return integer
 local function get_child_port()
-  local bound = child.lua_get([[require('websocket-text-relay.wtr-commands').get_port()]])
+  local bound = child.lua_get([[require('websocket-text-relay.editor.relay-manager').get_port()]])
   if type(bound) ~= 'number' or bound <= 0 then
     error('child server did not report a positive bound port: ' .. tostring(bound))
   end
@@ -413,8 +413,8 @@ local function obtain_free_port()
   child.cmd('WtrEnable')
   local free_port = get_child_port()
   child.cmd('WtrDisable')
-  eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_enabled()]]), false)
-  eq(child.lua_get([[require('websocket-text-relay.wtr-commands').get_port()]]), vim.NIL)
+  eq(child.lua_get([[require('websocket-text-relay.editor.relay-manager').is_enabled()]]), false)
+  eq(child.lua_get([[require('websocket-text-relay.editor.relay-manager').get_port()]]), vim.NIL)
   return free_port
 end
 
@@ -472,6 +472,7 @@ end
 
 T['cleans up and recovers after busy-port and invalid-host startup failures'] = function()
   local busy_result = child.lua_get([[(function()
+    local relay_manager = require('websocket-text-relay.editor.relay-manager')
     local server_thread = require('websocket-text-relay.websocket.server-thread')
     local wtr = require('websocket-text-relay.wtr-commands')
 
@@ -492,13 +493,13 @@ T['cleans up and recovers after busy-port and invalid-host startup failures'] = 
 
     require('websocket-text-relay').setup({ host = '127.0.0.1', port = busy_port })
     local cmd_ok, cmd_err = wtr.enable()
-    local cmd_running = wtr.is_enabled()
-    local cmd_is_server = wtr.is_server()
-    local cmd_get_port = wtr.get_port()
+    local cmd_running = relay_manager.is_enabled()
+    local cmd_is_server = relay_manager.is_server()
+    local cmd_get_port = relay_manager.get_port()
 
     wtr.disable()
-    local after_disable_running = wtr.is_enabled()
-    local after_disable_port = wtr.get_port()
+    local after_disable_running = relay_manager.is_enabled()
+    local after_disable_port = relay_manager.get_port()
 
     if not tcp:is_closing() then
       tcp:close()
@@ -535,6 +536,7 @@ T['cleans up and recovers after busy-port and invalid-host startup failures'] = 
   eq(busy_result.after_disable_port, nil)
 
   local host_result = child.lua_get([[(function()
+    local relay_manager = require('websocket-text-relay.editor.relay-manager')
     local server_thread = require('websocket-text-relay.websocket.server-thread')
     local wtr = require('websocket-text-relay.wtr-commands')
 
@@ -550,8 +552,8 @@ T['cleans up and recovers after busy-port and invalid-host startup failures'] = 
 
     require('websocket-text-relay').setup({ host = 'not-an-ip-address', port = 0 })
     local cmd_ok, cmd_err = wtr.enable()
-    local cmd_running = wtr.is_enabled()
-    local cmd_get_port = wtr.get_port()
+    local cmd_running = relay_manager.is_enabled()
+    local cmd_get_port = relay_manager.get_port()
 
     return {
       st_port = st_port,
@@ -581,7 +583,7 @@ T['cleans up and recovers after busy-port and invalid-host startup failures'] = 
   child.cmd('WtrEnable')
   local recovered_port = get_child_port()
   local child_pid = get_child_pid()
-  eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_enabled()]]), true)
+  eq(child.lua_get([[require('websocket-text-relay.editor.relay-manager').is_enabled()]]), true)
   wait_status_with_editor(recovered_port, 1, child_pid)
 end
 
@@ -592,7 +594,7 @@ T['rebinds exact same port across repeated WtrEnable, WtrDisable, and WtrReload 
 
   for cycle = 1, 5 do
     child.cmd('WtrEnable')
-    eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_enabled()]]), true)
+    eq(child.lua_get([[require('websocket-text-relay.editor.relay-manager').is_enabled()]]), true)
     eq(get_child_port(), specific_port)
     wait_status_with_editor(specific_port, 1, child_pid)
 
@@ -601,8 +603,8 @@ T['rebinds exact same port across repeated WtrEnable, WtrDisable, and WtrReload 
     ws.close()
 
     child.cmd('WtrDisable')
-    eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_enabled()]]), false)
-    eq(child.lua_get([[require('websocket-text-relay.wtr-commands').get_port()]]), vim.NIL)
+    eq(child.lua_get([[require('websocket-text-relay.editor.relay-manager').is_enabled()]]), false)
+    eq(child.lua_get([[require('websocket-text-relay.editor.relay-manager').get_port()]]), vim.NIL)
   end
 
   child.cmd('WtrEnable')
@@ -623,7 +625,7 @@ T['rebinds exact same port across repeated WtrEnable, WtrDisable, and WtrReload 
       child.cmd('WtrReload')
     end
 
-    eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_enabled()]]), true)
+    eq(child.lua_get([[require('websocket-text-relay.editor.relay-manager').is_enabled()]]), true)
     eq(get_child_port(), specific_port)
     wait_status_with_editor(specific_port, 1, child_pid)
 
@@ -633,8 +635,8 @@ T['rebinds exact same port across repeated WtrEnable, WtrDisable, and WtrReload 
   end
 
   child.cmd('WtrDisable')
-  eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_enabled()]]), false)
-  eq(child.lua_get([[require('websocket-text-relay.wtr-commands').get_port()]]), vim.NIL)
+  eq(child.lua_get([[require('websocket-text-relay.editor.relay-manager').is_enabled()]]), false)
+  eq(child.lua_get([[require('websocket-text-relay.editor.relay-manager').get_port()]]), vim.NIL)
 end
 
 T['tears down active WS and mid-handshake TCP clients quickly on WtrDisable'] = function()
@@ -656,8 +658,8 @@ T['tears down active WS and mid-handshake TCP clients quickly on WtrDisable'] = 
   eq(disable_ms < 500, true)
   eq(ws.wait_closed(1000), true)
   eq(idle.wait_closed(1000), true)
-  eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_enabled()]]), false)
-  eq(child.lua_get([[require('websocket-text-relay.wtr-commands').get_port()]]), vim.NIL)
+  eq(child.lua_get([[require('websocket-text-relay.editor.relay-manager').is_enabled()]]), false)
+  eq(child.lua_get([[require('websocket-text-relay.editor.relay-manager').get_port()]]), vim.NIL)
 
   ws.close()
   idle.close()

@@ -100,10 +100,10 @@ local function get_child_pid()
   return math.floor(pid)
 end
 
----Read the bound server port from `wtr-commands`.
+---Read the bound server port from `relay-manager`.
 ---@return integer
 local function get_child_port()
-  local bound = child.lua_get([[require('websocket-text-relay.wtr-commands').get_port()]])
+  local bound = child.lua_get([[require('websocket-text-relay.editor.relay-manager').get_port()]])
   if type(bound) ~= 'number' or bound <= 0 then
     error('child server did not report a positive bound port: ' .. tostring(bound))
   end
@@ -541,7 +541,7 @@ T['WtrEnable connects host editor client including allow_network_access = true (
 
   -- Restart with allow_network_access = true (binds 0.0.0.0; host editor must connect via 127.0.0.1).
   child.cmd('WtrDisable')
-  eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_enabled()]]), false)
+  eq(child.lua_get([[require('websocket-text-relay.editor.relay-manager').is_enabled()]]), false)
 
   local net_port = enable_and_wait_editor({ allow_network_access = true })
   eq(child.lua_get([[require('websocket-text-relay.options').opts.host]]), '0.0.0.0')
@@ -1045,7 +1045,7 @@ T['handles rapid WtrEnable/WtrDisable mid-connect cleanly'] = function()
     require('websocket-text-relay').setup({ host = '127.0.0.1', port = 0 })
     vim.cmd('WtrEnable')
     vim.cmd('WtrDisable')
-    local immediate_enabled = require('websocket-text-relay.wtr-commands').is_enabled()
+    local immediate_enabled = require('websocket-text-relay.editor.relay-manager').is_enabled()
     local immediate_relay = require('websocket-text-relay.editor.editor-relay').is_running()
     local immediate_autocmds = #vim.api.nvim_get_autocmds({ group = 'WebsocketTextRelayEditor' })
     vim.wait(60, function()
@@ -1056,7 +1056,7 @@ T['handles rapid WtrEnable/WtrDisable mid-connect cleanly'] = function()
       enabled = immediate_enabled,
       relay_running = immediate_relay,
       autocmds = immediate_autocmds,
-      after_enabled = require('websocket-text-relay.wtr-commands').is_enabled(),
+      after_enabled = require('websocket-text-relay.editor.relay-manager').is_enabled(),
       after_relay = require('websocket-text-relay.editor.editor-relay').is_running(),
     }
   end)()]])
@@ -1092,7 +1092,7 @@ T['WtrReload restarts server, reconnects host editor, and resumes relaying'] = f
   eq(watcher1.wait_closed(1000), true)
   watcher1.close()
 
-  eq(child.lua_get([[require('websocket-text-relay.wtr-commands').is_enabled()]]), true)
+  eq(child.lua_get([[require('websocket-text-relay.editor.relay-manager').is_enabled()]]), true)
   local new_port = get_child_port()
   wait_status_with_editor(new_port, 1, child_pid)
 

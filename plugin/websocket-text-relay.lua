@@ -1,3 +1,4 @@
+local relay_manager = require('websocket-text-relay.editor.relay-manager')
 local wtr = require('websocket-text-relay.wtr-commands')
 
 local augroup = vim.api.nvim_create_augroup('WebsocketTextRelay', { clear = true })
@@ -21,7 +22,7 @@ local function reload()
   if type(options_mod) == 'table' then
     prev_opts = options_mod.user_opts
   end
-  local was_running = wtr.is_enabled()
+  local was_running = relay_manager.is_enabled()
 
   wtr.disable()
   for name in pairs(package.loaded) do

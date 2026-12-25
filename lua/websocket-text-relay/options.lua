@@ -4,6 +4,7 @@ local DEFAULT_PORT = 38379
 local INVALID_HOST_PATTERN = '[%s%z\1-\31\127]'
 local INVALID_ALLOWED_HOST_PATTERN = '[%s,%z\1-\31\127]'
 
+-- User facing options, defaults not applied
 ---@class WtrUserOptions
 ---@field enabled? boolean Enabled on startup?
 ---@field host? string Bind address for the WebSocket server (defaults to 127.0.0.1, or 0.0.0.0 when allow_network_access is true).
@@ -12,6 +13,7 @@ local INVALID_ALLOWED_HOST_PATTERN = '[%s,%z\1-\31\127]'
 ---@field allowed_hosts? string[] Similar to CORS. Choose which urls are allowed to connect to the websocket interface.
 ---@field updates_per_second? number How many times per second to sync text.
 
+-- Resolved options with defaults applied to any missing user options
 ---@class WtrOptions
 ---@field host string
 ---@field port integer

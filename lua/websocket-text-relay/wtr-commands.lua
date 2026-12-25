@@ -7,26 +7,6 @@ local TOGGLE_GUARD_MS = 1000
 ---@type integer?
 local last_enabled_ms = nil
 
----@return boolean
-M.is_enabled = function()
-  return relay_manager.is_enabled()
-end
-
----@return boolean
-M.is_server = function()
-  return relay_manager.is_server()
-end
-
----@return WtrRelayRole
-M.get_role = function()
-  return relay_manager.get_role()
-end
-
----@return integer?
-M.get_port = function()
-  return relay_manager.get_port()
-end
-
 ---@return boolean, string?
 M.enable = function()
   if relay_manager.is_enabled() then
@@ -51,7 +31,7 @@ M.disable = function()
 end
 
 M.toggle = function()
-  if M.is_enabled() then
+  if relay_manager.is_enabled() then
     -- Prevent toggle from disabling the relay immediately after starting up.
     if last_enabled_ms ~= nil and (vim.uv.now() - last_enabled_ms) <= TOGGLE_GUARD_MS then
       return
