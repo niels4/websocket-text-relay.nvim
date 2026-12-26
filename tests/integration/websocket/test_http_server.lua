@@ -241,6 +241,69 @@ T['upgrades valid WebSocket request with 101 and RFC 6455 Sec-WebSocket-Accept']
   eq(received:find('Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n', 1, true) ~= nil, true)
 end
 
+T['negotiates optional Sec-WebSocket-Protocol: wtr.v2 with exact case-sensitive token matching'] = function()
+  local cases = {
+    {
+      name = 'absent header',
+      headers = {},
+      expect_subprotocol = false,
+    },
+    {
+      name = 'single matching token',
+      headers = { 'Sec-WebSocket-Protocol: wtr.v2' },
+      expect_subprotocol = true,
+    },
+    {
+      name = 'comma-separated token list',
+      headers = { 'Sec-WebSocket-Protocol: chat, wtr.v2, other' },
+      expect_subprotocol = true,
+    },
+    {
+      name = 'duplicate header lines',
+      headers = {
+        'Sec-WebSocket-Protocol: chat',
+        'Sec-WebSocket-Protocol: wtr.v2',
+      },
+      expect_subprotocol = true,
+    },
+    {
+      name = 'non-matching tokens',
+      headers = { 'Sec-WebSocket-Protocol: wtr.v1, other' },
+      expect_subprotocol = false,
+    },
+    {
+      name = 'wrong-case token',
+      headers = { 'Sec-WebSocket-Protocol: WTR.V2' },
+      expect_subprotocol = false,
+    },
+  }
+
+  for _, case in ipairs(cases) do
+    local lines = {
+      'GET / HTTP/1.1',
+      'Host: 127.0.0.1:' .. tostring(port),
+      'Connection: Upgrade',
+      'Upgrade: websocket',
+      'Sec-WebSocket-Version: 13',
+      'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+    }
+    for _, h in ipairs(case.headers) do
+      table.insert(lines, h)
+    end
+    table.insert(lines, '')
+    table.insert(lines, '')
+
+    local received = send_raw_http(table.concat(lines, '\r\n'))
+    eq({ name = case.name, ok = vim.startswith(received, 'HTTP/1.1 101 Switching Protocols\r\n') }, { name = case.name, ok = true })
+    eq({ name = case.name, ok = received:find('Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n', 1, true) ~= nil }, { name = case.name, ok = true })
+    if case.expect_subprotocol then
+      eq({ name = case.name, ok = received:find('Sec-WebSocket-Protocol: wtr.v2\r\n', 1, true) ~= nil }, { name = case.name, ok = true })
+    else
+      eq({ name = case.name, found = received:find('Sec-WebSocket-Protocol:', 1, true) }, { name = case.name, found = nil })
+    end
+  end
+end
+
 ---@param target_port integer
 ---@param host_header? string
 ---@param extra_headers? string[]

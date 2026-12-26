@@ -6,6 +6,7 @@ local DEFAULT_MAX_CONNECTIONS = 64
 local DEFAULT_HANDSHAKE_TIMEOUT_MS = 5000
 local DEFAULT_CLOSE_TIMEOUT_MS = 1000
 local MAX_CLOSE_WRITE_QUEUE_BYTES = 8 * 1024 * 1024
+local WS_SUBPROTOCOL = 'wtr.v2'
 
 ---@type table<integer, string?>
 local HTTP_STATUS_TEXT = {
@@ -529,6 +530,22 @@ local function validate_websocket_headers(req)
   return nil
 end
 
+---@param header_value? string
+---@param expected string
+---@return boolean
+local function has_exact_header_token(header_value, expected)
+  if not header_value then
+    return false
+  end
+  for part in header_value:gmatch('[^,]+') do
+    local trimmed = part:match('^[ \t]*(.-)[ \t]*$')
+    if trimmed == expected then
+      return true
+    end
+  end
+  return false
+end
+
 ---@param req WtrHttpRequest
 ---@param compiled? WtrCompiledHttpPolicy
 ---@return WtrHttpRejection?
@@ -673,14 +690,18 @@ local function handle_client(client, opts, policy)
     end
 
     local accept = M.compute_accept_key(req.headers['sec-websocket-key'])
-    local response = table.concat({
+    local response_lines = {
       'HTTP/1.1 101 Switching Protocols',
       'Upgrade: websocket',
       'Connection: Upgrade',
       'Sec-WebSocket-Accept: ' .. accept,
-      '',
-      '',
-    }, '\r\n')
+    }
+    if has_exact_header_token(req.headers['sec-websocket-protocol'], WS_SUBPROTOCOL) then
+      table.insert(response_lines, 'Sec-WebSocket-Protocol: ' .. WS_SUBPROTOCOL)
+    end
+    table.insert(response_lines, '')
+    table.insert(response_lines, '')
+    local response = table.concat(response_lines, '\r\n')
 
     local write_req = client:write(response, function(write_err)
       if write_err or client:is_closing() or not clients[client] then
